@@ -1,14 +1,19 @@
 import "reflect-metadata";
 import { NestFactory } from "@nestjs/core";
+import { apiReference } from "@scalar/nestjs-api-reference";
 import type { NextFunction, Request, Response } from "express";
 import { AppModule } from "./app/app.module";
 import { buildContainer } from "./app/container";
 import { loadConfig } from "./config";
 import { JsonLogger, LogContext } from "./infrastructure/observability/logger";
 import { HttpErrorFilter } from "./interface/http/error-mapping";
+import { openApiDocument } from "./interface/http/openapi";
 
 const CORRELATION_HEADER = "x-correlation-id";
 const VALID_CORRELATION = /^[\x21-\x7E]{1,128}$/;
+/** Scalar's browser bundle, pinned (the default CDN URL floats to the latest release). */
+const SCALAR_CDN = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.78.1";
+const QUIET_PATHS = ["/health", "/metrics", "/docs", "/openapi.json"];
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
@@ -28,7 +33,7 @@ async function bootstrap(): Promise<void> {
     const started = performance.now();
     LogContext.run({ correlationId }, () => {
       res.on("finish", () => {
-        if (req.path.startsWith("/health") || req.path === "/metrics") return;
+        if (QUIET_PATHS.some((p) => req.path.startsWith(p))) return;
         logger.info("http request", {
           method: req.method,
           path: req.route?.path ?? req.path,
@@ -41,6 +46,9 @@ async function bootstrap(): Promise<void> {
   });
 
   if (config.ENABLE_HTTP) {
+    // API reference: OpenAPI document + Scalar UI (unauthenticated, like health).
+    app.use("/openapi.json", (_req: Request, res: Response) => res.json(openApiDocument));
+    app.use("/docs", apiReference({ url: "/openapi.json", cdn: SCALAR_CDN, pageTitle: "Wagering Processor API" }));
     await app.listen(config.PORT, "0.0.0.0");
   } else {
     await app.init();

@@ -140,6 +140,20 @@ describe("operations", () => {
     expect(ready.body).toMatchObject({ status: "ready", checks: { postgres: { status: "up" }, sqs: { status: "up" } } });
   });
 
+  test("API reference: OpenAPI document and Scalar UI are served", async () => {
+    const spec = await api.request<{ openapi: string; paths: Record<string, unknown> }>("GET", "/openapi.json");
+    expect(spec.status).toBe(200);
+    expect(spec.body.openapi).toBe("3.1.0");
+    expect(Object.keys(spec.body.paths)).toEqual(
+      expect.arrayContaining(["/wallets", "/wagering/transactions", "/wallets/{walletId}/reconciliation", "/health/ready"]),
+    );
+    const docs = await fetch(`${instance.url}/docs`);
+    expect(docs.status).toBe(200);
+    const html = await docs.text();
+    expect(html).toContain("@scalar/api-reference@1.78.1");
+    expect(html).toContain("/openapi.json");
+  });
+
   test("metrics are exposed in Prometheus format", async () => {
     const text = await (await fetch(`${instance.url}/metrics`)).text();
     for (const name of [

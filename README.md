@@ -28,6 +28,8 @@ Cada instância roda HTTP, consumer SQS, publisher do outbox e worker de pendên
 curl -s localhost:3000/health/ready
 ```
 
+A documentação interativa da API (Scalar) fica em **http://localhost:3000/docs**.
+
 O emulador padrão é o MiniStack, porque é gratuito, leve e não pede conta. Para usar o LocalStack, use a última tag community, que funciona sem token e tem publish bem mais rápido (veja o [teste de carga](#teste-de-carga)). As suítes de teste passam com os dois.
 
 ```bash
@@ -69,6 +71,8 @@ Os testes de integração e de concorrência precisam de `docker compose up -d p
 | `GET` | `/providers/:providerId/wagering/transactions/:externalTransactionId` | consulta pelo id do provedor |
 | `GET` | `/health/live`, `/health/ready` | liveness e readiness (PostgreSQL e SQS) |
 | `GET` | `/metrics` | Prometheus |
+| `GET` | `/docs` | referência interativa da API ([Scalar](https://scalar.com)), com "try it" |
+| `GET` | `/openapi.json` | documento OpenAPI 3.1 |
 
 ```bash
 PLAYER=0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1
