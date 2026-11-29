@@ -1,0 +1,265 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { ReceiveMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
+import { WagerDecisionRecorder } from "../../src/application/wagering/decision-recorder";
+import { SubmitWagerTransactionUseCase } from "../../src/application/wagering/submit-wager-transaction";
+import { ReferenceRetryPolicy } from "../../src/domain/wagering/reference-retry-policy";
+import { JsonLogger } from "../../src/infrastructure/observability/logger";
+import { SqsWagerConsumer } from "../../src/interface/sqs/wager-consumer";
+import { assertGlobalLedgerInvariant, testDataSource, walletSnapshot } from "../support/db";
+import { TEST_ENV } from "../support/env";
+import { failingUnitOfWork, Harness, metricValue, openWallet, startHarness, uuid, wager, WalletHandle } from "../support/harness";
+import { waitFor } from "../support/instances";
+import {
+  approximateCounts,
+  createIsolatedQueues,
+  deleteQueues,
+  drain,
+  IsolatedQueues,
+  sendRaw,
+  sendWagerMessage,
+  testSqsClient,
+} from "../support/sqs";
+import { TcpProxy } from "../support/tcp-proxy";
+
+/**
+ * The real consumer against a real SQS emulator and PostgreSQL. Each test
+ * gets its own queues; MAX_ATTEMPTS = 3 so the retry budget is reached fast.
+ */
+const MAX_ATTEMPTS = 3;
+let h: Harness;
+let sqs: SQSClient;
+const cleanup: (() => Promise<unknown> | unknown)[] = [];
+
+beforeAll(async () => {
+  h = await startHarness();
+  sqs = testSqsClient();
+});
+
+afterEach(async () => {
+  while (cleanup.length) await cleanup.pop()!();
+});
+
+afterAll(async () => {
+  await assertGlobalLedgerInvariant(h.ds);
+  await h.close();
+  sqs.destroy();
+});
+
+const quietLogger = () => new JsonLogger({ service: "consumer-test" }, "error", () => undefined);
+
+function consumerFor(
+  queues: IsolatedQueues,
+  overrides: { submit?: SubmitWagerTransactionUseCase; app?: Harness["app"]; consumerName?: string; maxAttempts?: number } = {},
+) {
+  const app = overrides.app ?? h.app;
+  return new SqsWagerConsumer(sqs, overrides.submit ?? app.submitWager, app.recordWagerFailure, h.metrics, quietLogger(), {
+    queueUrl: queues.urls.wager,
+    dlqUrl: queues.urls.dlq,
+    consumerName: overrides.consumerName ?? `consumer-${uuid()}`,
+    waitTimeSeconds: 1,
+    visibilityTimeoutSeconds: 5,
+    batchSize: 10,
+    maxAttempts: overrides.maxAttempts ?? MAX_ATTEMPTS,
+    retryBaseSeconds: 1,
+    retryMaxSeconds: 2,
+    shutdownTimeoutMs: 5_000,
+  });
+}
+
+async function isolatedQueues(label: string): Promise<IsolatedQueues> {
+  const queues = await createIsolatedQueues(sqs, label, MAX_ATTEMPTS, 5);
+  cleanup.push(() => deleteQueues(sqs, queues));
+  return queues;
+}
+
+function running(consumer: SqsWagerConsumer): SqsWagerConsumer {
+  consumer.start();
+  cleanup.push(() => consumer.stop());
+  return consumer;
+}
+
+function betData(w: WalletHandle, amount: string, extra: Record<string, unknown> = {}) {
+  const externalTransactionId = `ext-${uuid()}`;
+  return {
+    providerId: "provider-a",
+    externalTransactionId,
+    idempotencyKey: `provider-a:${externalTransactionId}`,
+    playerId: w.playerId,
+    walletId: w.id,
+    roundId: "round-1",
+    gameId: "fortune-chimp",
+    kind: "BET",
+    money: { amount, currency: "BRL" },
+    ...extra,
+  };
+}
+
+const queueEmpty = (url: string) => async () => {
+  const c = await approximateCounts(sqs, url);
+  return c.visible === 0 && c.inFlight === 0;
+};
+
+describe("SQS consumer", () => {
+  test("processes a message through the shared use case and acks it after commit", async () => {
+    const q = await isolatedQueues("ack");
+    const w = await openWallet(h.app, "100.00");
+    const consumerName = `consumer-${uuid()}`;
+    running(consumerFor(q, { consumerName }));
+    const messageId = `msg-${uuid()}`;
+    await sendWagerMessage(sqs, q.urls.wager, { messageId, walletId: w.id, data: betData(w, "25.00") });
+
+    await waitFor(async () => (await walletSnapshot(h.ds, w.id)).balance === "75.00", 15_000, "bet applied");
+    await waitFor(queueEmpty(q.urls.wager), 15_000, "message acked");
+    const inbox = await h.ds.query(`SELECT 1 FROM inbox_messages WHERE consumer_name = $1 AND message_id = $2`, [consumerName, messageId]);
+    expect(inbox).toHaveLength(1);
+  });
+
+  test("redelivery of the same message is absorbed by the inbox (one debit)", async () => {
+    const q = await isolatedQueues("redelivery");
+    const w = await openWallet(h.app, "100.00");
+    const data = betData(w, "10.00");
+    const messageId = `msg-${uuid()}`;
+    const before = await metricValue(h.metrics, "wagering_duplicates_total", { layer: "inbox" });
+    // Different deduplication ids defeat the broker's FIFO dedup on purpose:
+    // the database is the guarantee, not the broker.
+    for (let i = 0; i < 3; i++) {
+      await sendWagerMessage(sqs, q.urls.wager, { messageId, walletId: w.id, data, deduplicationId: `${messageId}-${i}` });
+    }
+    running(consumerFor(q));
+
+    await waitFor(queueEmpty(q.urls.wager), 20_000, "all deliveries acked");
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "90.00", debits: 1 });
+    expect(await metricValue(h.metrics, "wagering_duplicates_total", { layer: "inbox" })).toBe(before + 2);
+  });
+
+  test("the same operation under two message ids is still applied once (idempotency key)", async () => {
+    const q = await isolatedQueues("two-ids");
+    const w = await openWallet(h.app, "100.00");
+    const data = betData(w, "10.00");
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data });
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data });
+    running(consumerFor(q));
+    await waitFor(queueEmpty(q.urls.wager), 20_000, "both acked");
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "90.00", debits: 1 });
+  });
+
+  test("business rejections are terminal: acked, not retried, not dead-lettered", async () => {
+    const q = await isolatedQueues("business");
+    const w = await openWallet(h.app, "5.00");
+    const data = betData(w, "50.00");
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data });
+    running(consumerFor(q));
+    await waitFor(queueEmpty(q.urls.wager), 15_000, "rejection acked");
+    const [tx] = await h.ds.query(`SELECT status, failure_code FROM wager_transactions WHERE idempotency_key = $1`, [data.idempotencyKey]);
+    expect(tx).toEqual({ status: "REJECTED", failure_code: "INSUFFICIENT_FUNDS" });
+    expect(await drain(sqs, q.urls.dlq, 1)).toHaveLength(0);
+  });
+
+  test("permanent failures go straight to the DLQ with a reason", async () => {
+    const q = await isolatedQueues("permanent");
+    const w = await openWallet(h.app, "100.00");
+    const conflicting = betData(w, "10.00");
+    // Already submitted over HTTP with 10.00; the queue now carries the same key with 99.00.
+    await h.app.submitWager.execute(wager(w, "BET", "10.00", { externalTransactionId: conflicting.externalTransactionId }), {
+      source: "http",
+      correlationId: uuid(),
+    });
+
+    await sendRaw(sqs, q.urls.wager, "{not json", "g-1", `d-${uuid()}`);
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data: betData(w, "10.00", { kind: "OPENING" }) });
+    await sendWagerMessage(sqs, q.urls.wager, {
+      messageId: `msg-${uuid()}`,
+      walletId: w.id,
+      data: { ...conflicting, money: { amount: "99.00", currency: "BRL" } },
+    });
+    running(consumerFor(q));
+
+    await waitFor(queueEmpty(q.urls.wager), 20_000, "source queue emptied");
+    const parked = await drain(sqs, q.urls.dlq);
+    const reasons = parked.map((m) => m.MessageAttributes?.reason?.StringValue).sort();
+    expect(reasons).toEqual(["IDEMPOTENCY_KEY_CONFLICT", "INVALID_MESSAGE", "INVALID_MESSAGE"]);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "90.00", debits: 1 });
+  });
+
+  test("transient failures are retried with backoff; exhausted retries go to the DLQ and are recorded FAILED", async () => {
+    const q = await isolatedQueues("exhausted");
+    const w = await openWallet(h.app, "100.00");
+    const data = betData(w, "10.00");
+    const alwaysFailing = new SubmitWagerTransactionUseCase({
+      uow: failingUnitOfWork(h.app.uow, "outbox.enqueue", new Error("simulated outage")),
+      clock: h.app.clock,
+      ids: h.app.ids,
+      retryPolicy: new ReferenceRetryPolicy(ReferenceRetryPolicy.defaults),
+      recorder: new WagerDecisionRecorder(h.app.ids),
+      metrics: h.metrics,
+      logger: quietLogger(),
+    });
+    const retriesBefore = await metricValue(h.metrics, "wagering_sqs_messages_total", { outcome: "retry_scheduled" });
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data });
+    running(consumerFor(q, { submit: alwaysFailing }));
+
+    await waitFor(queueEmpty(q.urls.wager), 40_000, "message dead-lettered");
+    const [parked] = await drain(sqs, q.urls.dlq);
+    expect(parked?.MessageAttributes?.reason?.StringValue).toBe("RETRIES_EXHAUSTED");
+    expect(await metricValue(h.metrics, "wagering_sqs_messages_total", { outcome: "retry_scheduled" })).toBe(
+      retriesBefore + MAX_ATTEMPTS - 1,
+    );
+
+    const [tx] = await h.ds.query(`SELECT status, failure_code FROM wager_transactions WHERE idempotency_key = $1`, [data.idempotencyKey]);
+    expect(tx).toEqual({ status: "FAILED", failure_code: "PROCESSING_RETRIES_EXHAUSTED" });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
+  });
+
+  test("PostgreSQL outage: messages wait in the queue and are applied once the database is back", async () => {
+    const q = await isolatedQueues("db-down");
+    const w = await openWallet(h.app, "100.00");
+    const target = new URL(TEST_ENV.databaseUrl);
+    const proxy = new TcpProxy(target.hostname, Number(target.port || 5432)).start();
+    cleanup.push(() => proxy.stop());
+    const proxied = new URL(TEST_ENV.databaseUrl);
+    proxied.hostname = "127.0.0.1";
+    proxied.port = String(proxy.port);
+    const ds = testDataSource({ url: proxied.toString(), poolSize: 4 });
+    await ds.initialize();
+    cleanup.push(() => ds.destroy().catch(() => undefined));
+    const viaProxy = await startHarness({ ds });
+
+    proxy.cut();
+    const data = betData(w, "15.00");
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data });
+    // More attempts than the outage lasts, so the message is not dead-lettered.
+    running(consumerFor(q, { app: viaProxy.app, maxAttempts: 20 }));
+
+    await Bun.sleep(3_000);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00" });
+    proxy.restore();
+
+    await waitFor(async () => (await walletSnapshot(h.ds, w.id)).balance === "85.00", 30_000, "applied after recovery");
+    await waitFor(queueEmpty(q.urls.wager), 15_000, "acked after recovery");
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ debits: 1 });
+    expect(await drain(sqs, q.urls.dlq, 1)).toHaveLength(0);
+  });
+
+  test("on shutdown, received but unstarted messages are returned to the queue", async () => {
+    const q = await isolatedQueues("shutdown");
+    const w = await openWallet(h.app, "100.00");
+    for (let i = 0; i < 3; i++) {
+      await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data: betData(w, "1.00") });
+    }
+    const received = await sqs.send(
+      new ReceiveMessageCommand({
+        QueueUrl: q.urls.wager,
+        MaxNumberOfMessages: 10,
+        WaitTimeSeconds: 2,
+        VisibilityTimeout: 60,
+        MessageSystemAttributeNames: ["All"],
+      }),
+    );
+    expect(received.Messages?.length).toBeGreaterThan(0);
+    // A consumer that is not running (as after SIGTERM) releases instead of processing.
+    await consumerFor(q).handleBatch(received.Messages ?? []);
+    await waitFor(async () => (await approximateCounts(sqs, q.urls.wager)).visible === 3, 10_000, "visibility reset");
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00" });
+    await drain(sqs, q.urls.wager);
+  });
+});

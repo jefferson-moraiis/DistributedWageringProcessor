@@ -1,0 +1,3 @@
+[test]
+# Integration and concurrency suites raise the per-test timeout on the CLI (package.json).
+preload = ["./test/support/preload.ts"]

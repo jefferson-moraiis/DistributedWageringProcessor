@@ -1,0 +1,178 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { Api, newId } from "../support/api";
+import { resetDatabaseOnce } from "../support/db";
+import { Instance, startInstance } from "../support/instances";
+import { createIsolatedQueues, deleteQueues, IsolatedQueues, testSqsClient } from "../support/sqs";
+
+/** The real service (separate process, real PostgreSQL and SQS) over HTTP. */
+let instance: Instance;
+let api: Api;
+let queues: IsolatedQueues;
+const sqs = testSqsClient();
+
+beforeAll(async () => {
+  await resetDatabaseOnce();
+  queues = await createIsolatedQueues(sqs, "http");
+  instance = await startInstance("http-api", queues.env);
+  api = new Api([instance.url]);
+});
+
+afterAll(async () => {
+  await instance?.stop();
+  await deleteQueues(sqs, queues);
+  sqs.destroy();
+});
+
+const bet = (w: { id: string; playerId: string }, amount: string, extra: Record<string, unknown> = {}) => ({
+  externalTransactionId: `ext-${newId()}`,
+  playerId: w.playerId,
+  walletId: w.id,
+  kind: "BET",
+  money: { amount, currency: "BRL" },
+  ...extra,
+});
+
+describe("HTTP status contract", () => {
+  test("wallet: 201 created, 409 duplicate, 400 invalid money, 404 unknown", async () => {
+    const playerId = newId();
+    const created = await api.request("POST", "/wallets", { playerId, initialBalance: { amount: "1000.00", currency: "BRL" } });
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({ playerId, balance: { amount: "1000.00", currency: "BRL" }, version: 1 });
+
+    const dup = await api.request("POST", "/wallets", { playerId, initialBalance: { amount: "1.00", currency: "BRL" } });
+    expect(dup.status).toBe(409);
+    expect(dup.body).toMatchObject({ error: { code: "WALLET_ALREADY_EXISTS", retryable: false } });
+
+    for (const amount of ["1e3", "10.001", "-1.00", "NaN", "", "Infinity"]) {
+      const bad = await api.request("POST", "/wallets", { playerId: newId(), initialBalance: { amount, currency: "BRL" } });
+      expect(bad.status).toBe(400);
+    }
+    expect((await api.request("GET", `/wallets/${newId()}`)).status).toBe(404);
+    expect((await api.request("GET", `/wallets/not-a-uuid`)).status).toBe(400);
+  });
+
+  test("transactions: 201 / 200 replay / 409 conflict / 422 rejection / 202 pending / 400 invalid", async () => {
+    const w = await api.createWallet("100.00");
+    const body = bet(w, "25.00");
+
+    const first = await api.submit(body);
+    expect(first.status).toBe(201);
+    expect(first.body).toEqual({
+      transactionId: expect.any(String),
+      status: "PROCESSED",
+      balance: { amount: "75.00", currency: "BRL" },
+      idempotentReplay: false,
+    });
+
+    const replay = await api.submit(body);
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("idempotent-replayed")).toBe("true");
+    expect(replay.body).toEqual({ ...first.body, idempotentReplay: true });
+
+    const conflict = await api.submit({ ...body, money: { amount: "26.00", currency: "BRL" } });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body).toMatchObject({ error: { code: "IDEMPOTENCY_KEY_CONFLICT" } });
+
+    const broke = await api.submit(bet(w, "500.00"));
+    expect(broke.status).toBe(422);
+    expect(broke.body).toMatchObject({ status: "REJECTED", failureCode: "INSUFFICIENT_FUNDS" });
+
+    const early = await api.submit(bet(w, "5.00", { kind: "REFUND", referenceExternalTransactionId: `later-${newId()}` }));
+    expect(early.status).toBe(202);
+    expect(early.body).toMatchObject({ status: "PENDING_REFERENCE" });
+
+    const noKey = await api.request("POST", "/wagering/transactions", { providerId: "provider-a", roundId: "r", gameId: "g", ...bet(w, "1.00") });
+    expect(noKey.status).toBe(400);
+    expect(noKey.body).toMatchObject({ error: { code: "MISSING_IDEMPOTENCY_KEY" } });
+
+    const opening = await api.submit(bet(w, "1.00", { kind: "OPENING" }));
+    expect(opening.status).toBe(400);
+    expect(opening.body).toMatchObject({ error: { code: "KIND_NOT_ALLOWED" } });
+
+    const refundWithoutRef = await api.submit(bet(w, "1.00", { kind: "REFUND" }));
+    expect(refundWithoutRef.status).toBe(400);
+
+    const unknownField = await api.submit(bet(w, "1.00", { surprise: true }));
+    expect(unknownField.status).toBe(400);
+
+    const ghost = await api.submit(bet({ id: newId(), playerId: newId() }, "1.00"));
+    expect(ghost.status).toBe(422);
+    expect(ghost.body).toMatchObject({ transactionId: null, failureCode: "WALLET_NOT_FOUND" });
+  });
+
+  test("queries: by id, by provider id, ledger pages and reconciliation", async () => {
+    const w = await api.createWallet("50.00");
+    const body = bet(w, "10.00");
+    const tx = await api.submit(body);
+    const byId = await api.request("GET", `/wagering/transactions/${tx.body.transactionId}`);
+    expect(byId.status).toBe(200);
+    expect(byId.body).toMatchObject({ kind: "BET", status: "PROCESSED", money: { amount: "10.00", currency: "BRL" } });
+    const byExternal = await api.transactionByExternalId("provider-a", body.externalTransactionId);
+    expect(byExternal.body).toMatchObject({ status: "PROCESSED", balance: { amount: "40.00" } });
+    expect((await api.request("GET", `/providers/provider-a/wagering/transactions/nope`)).status).toBe(404);
+
+    const page1 = await api.request<{ items: { walletVersion: number }[]; nextCursor: string | null }>(
+      "GET",
+      `/wallets/${w.id}/ledger?limit=1`,
+    );
+    expect(page1.body.items.map((i) => i.walletVersion)).toEqual([1]);
+    const page2 = await api.request<{ items: { walletVersion: number }[]; nextCursor: string | null }>(
+      "GET",
+      `/wallets/${w.id}/ledger?limit=1&cursor=${page1.body.nextCursor}`,
+    );
+    expect(page2.body.items.map((i) => i.walletVersion)).toEqual([2]);
+    expect(page2.body.nextCursor).toBeNull();
+    expect((await api.request("GET", `/wallets/${w.id}/ledger?cursor=bogus`)).status).toBe(400);
+
+    const rec = await api.reconcile(w.id);
+    expect(rec.status).toBe(200);
+    expect(rec.body).toMatchObject({ consistent: true, checkedEntries: 2 });
+  });
+});
+
+describe("operations", () => {
+  test("health checks are open and separate", async () => {
+    const live = await api.request("GET", "/health/live");
+    expect(live.status).toBe(200);
+    const ready = await api.request("GET", "/health/ready");
+    expect(ready.status).toBe(200);
+    expect(ready.body).toMatchObject({ status: "ready", checks: { postgres: { status: "up" }, sqs: { status: "up" } } });
+  });
+
+  test("metrics are exposed in Prometheus format", async () => {
+    const text = await (await fetch(`${instance.url}/metrics`)).text();
+    for (const name of [
+      "wagering_transactions_total",
+      "wagering_duplicates_total",
+      "wagering_processing_duration_seconds",
+      "wagering_outbox_pending",
+      "wagering_outbox_lag_seconds",
+    ]) {
+      expect(text).toContain(name);
+    }
+    expect(await instance.metric("wagering_duplicates_total", { layer: "idempotency_key" })).toBeGreaterThanOrEqual(1);
+  });
+
+  test("logs are JSON with correlation ids and carry no monetary values", async () => {
+    const correlationId = `corr-${newId()}`;
+    const w = await api.createWallet("77.77");
+    await api.request(
+      "POST",
+      "/wagering/transactions",
+      { providerId: "provider-a", roundId: "r", gameId: "g", ...bet(w, "12.34", { externalTransactionId: `log-${newId()}` }) },
+      { "Idempotency-Key": `provider-a:log-check-${newId()}`, "X-Correlation-Id": correlationId },
+    );
+    await Bun.sleep(200);
+    const lines = readFileSync(instance.logFile, "utf8").trim().split("\n");
+    const records = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const mine = records.filter((r) => r.correlationId === correlationId);
+    expect(mine.length).toBeGreaterThan(0);
+    expect(mine.some((r) => r.walletId === w.id && r.providerId === "provider-a" && r.transactionId)).toBe(true);
+    const raw = lines.join("\n");
+    // As JSON string values (timestamps like "12:00:12.345Z" would match a bare substring).
+    expect(raw).not.toContain('"77.77"');
+    expect(raw).not.toContain('"12.34"');
+    expect(raw).not.toContain('"amount"');
+  });
+});

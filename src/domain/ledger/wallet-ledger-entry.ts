@@ -1,0 +1,100 @@
+import { Money } from "../money/money";
+import { UnbalancedLedgerEntryError } from "../shared/domain-error";
+
+export enum LedgerDirection {
+  Debit = "DEBIT",
+  Credit = "CREDIT",
+}
+
+export function invertDirection(direction: LedgerDirection): LedgerDirection {
+  return direction === LedgerDirection.Debit ? LedgerDirection.Credit : LedgerDirection.Debit;
+}
+
+export interface CreateLedgerEntryProps {
+  id: string;
+  walletId: string;
+  transactionId: string;
+  direction: LedgerDirection;
+  money: Money;
+  balanceBefore: Money;
+  balanceAfter: Money;
+  /** Wallet version reached by applying this entry. Unique per wallet. */
+  walletVersion: number;
+  createdAt: Date;
+}
+
+export type LedgerEntryState = CreateLedgerEntryProps;
+
+/**
+ * Immutable ledger line. There are no setters and no transition methods: once
+ * built, an entry can only be read. The database enforces the same rule with
+ * triggers that refuse UPDATE, DELETE and TRUNCATE.
+ */
+export class WalletLedgerEntry {
+  private constructor(
+    public readonly id: string,
+    public readonly walletId: string,
+    public readonly transactionId: string,
+    public readonly direction: LedgerDirection,
+    public readonly money: Money,
+    public readonly balanceBefore: Money,
+    public readonly balanceAfter: Money,
+    public readonly walletVersion: number,
+    public readonly createdAt: Date,
+  ) {
+    Object.freeze(this);
+  }
+
+  /** Validates the arithmetic: balanceBefore ± money === balanceAfter. */
+  static create(props: CreateLedgerEntryProps): WalletLedgerEntry {
+    const entry = WalletLedgerEntry.build(props);
+    if (!entry.money.isPositive()) {
+      throw new UnbalancedLedgerEntryError("ledger entry amount must be positive");
+    }
+    if (entry.balanceBefore.isNegative() || entry.balanceAfter.isNegative()) {
+      throw new UnbalancedLedgerEntryError("ledger entry balances must not be negative");
+    }
+    if (!Number.isInteger(entry.walletVersion) || entry.walletVersion < 1) {
+      throw new UnbalancedLedgerEntryError("ledger entry wallet version must be a positive integer");
+    }
+    // isBalanced() also throws CurrencyMismatchError if currencies differ.
+    if (!entry.isBalanced()) {
+      throw new UnbalancedLedgerEntryError(
+        `unbalanced ledger entry: ${entry.balanceBefore} ${entry.direction} ${entry.money} != ${entry.balanceAfter}`,
+      );
+    }
+    return entry;
+  }
+
+  /** Rebuilds a persisted entry without re-running validations. */
+  static rehydrate(state: LedgerEntryState): WalletLedgerEntry {
+    return WalletLedgerEntry.build(state);
+  }
+
+  isBalanced(): boolean {
+    const expected =
+      this.direction === LedgerDirection.Credit
+        ? this.balanceBefore.add(this.money)
+        : this.balanceBefore.subtract(this.money);
+    return expected.equals(this.balanceAfter);
+  }
+
+  /** Signed effect on the balance: +money for credits, -money for debits. */
+  signedAmount(): Money {
+    return this.direction === LedgerDirection.Credit ? this.money : this.money.negate();
+  }
+
+  private static build(props: CreateLedgerEntryProps): WalletLedgerEntry {
+    return new WalletLedgerEntry(
+      props.id,
+      props.walletId,
+      props.transactionId,
+      props.direction,
+      props.money,
+      props.balanceBefore,
+      props.balanceAfter,
+      props.walletVersion,
+      props.createdAt,
+    );
+  }
+}

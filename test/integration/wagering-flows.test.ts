@@ -1,0 +1,299 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { ExternalTransactionConflictError, IdempotencyConflictError } from "../../src/application/errors";
+import { Money } from "../../src/domain/money/money";
+import { FailureCode } from "../../src/domain/wagering/failure-code";
+import { assertGlobalLedgerInvariant, walletSnapshot } from "../support/db";
+import { brl, Harness, httpCtx, metricValue, openWallet, startHarness, wager } from "../support/harness";
+
+/** Use cases against the real schema (PostgreSQL in a container), no mocks. */
+let h: Harness;
+
+beforeAll(async () => {
+  h = await startHarness();
+});
+
+afterAll(async () => {
+  await assertGlobalLedgerInvariant(h.ds);
+  await h.close();
+});
+
+const submit = (cmd: Parameters<Harness["app"]["submitWager"]["execute"]>[0]) => h.app.submitWager.execute(cmd, httpCtx());
+
+async function outboxEvents(aggregateIds: string[]): Promise<string[]> {
+  const rows: { event_type: string }[] = await h.ds.query(
+    `SELECT event_type FROM outbox_messages WHERE aggregate_id = ANY($1) ORDER BY seq`,
+    [aggregateIds],
+  );
+  return rows.map((r) => r.event_type);
+}
+
+describe("wallet opening", () => {
+  test("positive initial balance = OPENING transaction + CREDIT entry + event, in one transaction", async () => {
+    const w = await openWallet(h.app, "1000.00");
+    expect(await walletSnapshot(h.ds, w.id)).toEqual({ balance: "1000.00", version: 1, entries: 1, debits: 0, credits: 1 });
+    const [opening] = await h.ds.query(`SELECT kind, status, provider_id FROM wager_transactions WHERE wallet_id = $1`, [w.id]);
+    expect(opening).toEqual({ kind: "OPENING", status: "PROCESSED", provider_id: "internal" });
+    expect(await outboxEvents([w.id])).toEqual(["WalletBalanceChanged"]);
+  });
+
+  test("zero initial balance: no transaction, no entry", async () => {
+    const w = await openWallet(h.app, "0.00");
+    expect(await walletSnapshot(h.ds, w.id)).toEqual({ balance: "0.00", version: 1, entries: 0, debits: 0, credits: 0 });
+  });
+
+  test("a second wallet for the same player and currency is a conflict; another currency is fine", async () => {
+    const w = await openWallet(h.app, "1.00");
+    const again = h.app.createWallet.execute({ playerId: w.playerId, initialBalance: brl("5.00"), correlationId: "c" });
+    await expect(again).rejects.toMatchObject({ code: "WALLET_ALREADY_EXISTS" });
+    const usd = await h.app.createWallet.execute({
+      playerId: w.playerId,
+      initialBalance: Money.from({ amount: "5.00", currency: "USD" }),
+      correlationId: "c",
+    });
+    expect(usd.currency).toBe("USD");
+  });
+});
+
+describe("BET / WIN / LOSS / REFUND / ROLLBACK", () => {
+  test("a full round: BET, WIN, then ROLLBACK of the WIN", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "25.00", { roundId: "r-1" });
+    expect((await submit(bet)).result).toMatchObject({ status: "PROCESSED", balance: { amount: "75.00", currency: "BRL" } });
+
+    const win = wager(w, "WIN", "60.00", { roundId: "r-1", referenceExternalTransactionId: bet.externalTransactionId });
+    expect((await submit(win)).result).toMatchObject({ status: "PROCESSED", balance: { amount: "135.00" } });
+
+    const rollback = wager(w, "ROLLBACK", "60.00", { roundId: "r-1", referenceExternalTransactionId: win.externalTransactionId });
+    expect((await submit(rollback)).result).toMatchObject({ status: "PROCESSED", balance: { amount: "75.00" } });
+
+    expect(await walletSnapshot(h.ds, w.id)).toEqual({ balance: "75.00", version: 4, entries: 4, debits: 2, credits: 2 });
+  });
+
+  test("LOSS is recorded and emits Processed, but moves no money and writes no entry", async () => {
+    const w = await openWallet(h.app, "50.00");
+    const bet = wager(w, "BET", "10.00");
+    await submit(bet);
+    const loss = wager(w, "LOSS", "0.00", { referenceExternalTransactionId: bet.externalTransactionId });
+    const out = await submit(loss);
+    expect(out.result).toMatchObject({ status: "PROCESSED", balance: { amount: "40.00" } });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "40.00", version: 2, entries: 2 });
+    expect(await outboxEvents([out.result.transactionId!])).toEqual(["WagerTransactionProcessed"]);
+  });
+
+  test("REFUND reverses a BET once; a second REFUND or a ROLLBACK of it is rejected", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "30.00");
+    await submit(bet);
+    const ref = { referenceExternalTransactionId: bet.externalTransactionId };
+    expect((await submit(wager(w, "REFUND", "30.00", ref))).result).toMatchObject({ status: "PROCESSED", balance: { amount: "100.00" } });
+    expect((await submit(wager(w, "REFUND", "30.00", ref))).result).toMatchObject({
+      status: "REJECTED",
+      failureCode: FailureCode.ReferenceAlreadyReversed,
+    });
+    expect((await submit(wager(w, "ROLLBACK", "30.00", ref))).result.failureCode).toBe(FailureCode.ReferenceAlreadyReversed);
+    expect((await submit(wager(w, "WIN", "50.00", ref))).result.failureCode).toBe(FailureCode.ReferenceAlreadyReversed);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", entries: 3 });
+  });
+
+  test("reference rules: kind, amount, round, player", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "10.00", { roundId: "round-x" });
+    const win = wager(w, "WIN", "15.00", { roundId: "round-x", referenceExternalTransactionId: bet.externalTransactionId });
+    await submit(bet);
+    await submit(win);
+    const codeOf = async (cmd: ReturnType<typeof wager>) => (await submit(cmd)).result.failureCode;
+
+    expect(await codeOf(wager(w, "REFUND", "15.00", { roundId: "round-x", referenceExternalTransactionId: win.externalTransactionId }))).toBe(
+      FailureCode.InvalidReferenceKind,
+    );
+    expect(await codeOf(wager(w, "REFUND", "9.99", { roundId: "round-x", referenceExternalTransactionId: bet.externalTransactionId }))).toBe(
+      FailureCode.ReversalAmountMismatch,
+    );
+    expect(await codeOf(wager(w, "REFUND", "10.00", { roundId: "other", referenceExternalTransactionId: bet.externalTransactionId }))).toBe(
+      FailureCode.ReferenceMismatch,
+    );
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "105.00", entries: 3 });
+  });
+
+  test("insufficient funds and reversal-insufficient-funds are distinct, auditable rejections", async () => {
+    const w = await openWallet(h.app, "10.00");
+    const bet = await submit(wager(w, "BET", "10.01"));
+    expect(bet.result).toMatchObject({ status: "REJECTED", failureCode: FailureCode.InsufficientFunds, balance: { amount: "10.00" } });
+
+    const win = wager(w, "WIN", "50.00");
+    await submit(win);
+    await submit(wager(w, "BET", "55.00")); // spends the WIN
+    const rollback = await submit(wager(w, "ROLLBACK", "50.00", { referenceExternalTransactionId: win.externalTransactionId }));
+    expect(rollback.result).toMatchObject({ status: "REJECTED", failureCode: FailureCode.ReversalInsufficientFunds });
+
+    const [row] = await h.ds.query(`SELECT status, failure_code FROM wager_transactions WHERE id = $1`, [rollback.result.transactionId]);
+    expect(row).toEqual({ status: "REJECTED", failure_code: "REVERSAL_INSUFFICIENT_FUNDS" });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "5.00", entries: 3 });
+  });
+
+  test("currency conflict and wrong player are rejected without effects", async () => {
+    const w = await openWallet(h.app, "10.00");
+    expect((await submit(wager(w, "BET", "1.00", { currency: "USD" }))).result.failureCode).toBe(FailureCode.CurrencyMismatch);
+    expect((await submit(wager(w, "BET", "1.00", { playerId: Bun.randomUUIDv7() }))).result.failureCode).toBe(
+      FailureCode.PlayerWalletMismatch,
+    );
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "10.00", version: 1 });
+  });
+
+  test("unknown wallet: rejected with WALLET_NOT_FOUND, nothing persisted but the event", async () => {
+    const ghost = { id: Bun.randomUUIDv7(), playerId: Bun.randomUUIDv7() };
+    const cmd = wager(ghost, "BET", "1.00");
+    const out = await submit(cmd);
+    expect(out.result).toMatchObject({ transactionId: null, status: "REJECTED", failureCode: FailureCode.WalletNotFound });
+    expect(await outboxEvents([`${cmd.providerId}:${cmd.externalTransactionId}`])).toEqual(["WagerTransactionRejected"]);
+    expect(await h.ds.query(`SELECT 1 FROM wager_transactions WHERE idempotency_key = $1`, [cmd.idempotencyKey])).toEqual([]);
+  });
+});
+
+describe("idempotency", () => {
+  test("replay returns the original result and balance, without a second effect", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "40.00");
+    const first = await submit(bet);
+    await submit(wager(w, "BET", "10.00")); // balance moves on
+    const replay = await submit(bet);
+    expect(replay.result).toEqual({ ...first.result, idempotentReplay: true });
+    expect(replay.result.balance).toEqual({ amount: "60.00", currency: "BRL" });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "50.00", debits: 2 });
+    expect(await metricValue(h.metrics, "wagering_duplicates_total", { layer: "idempotency_key" })).toBeGreaterThanOrEqual(1);
+  });
+
+  test("a rejected transaction replays as the same rejection", async () => {
+    const w = await openWallet(h.app, "1.00");
+    const bet = wager(w, "BET", "2.00");
+    const first = await submit(bet);
+    await submit(wager(w, "WIN", "100.00")); // now it would be affordable
+    expect((await submit(bet)).result).toEqual({ ...first.result, idempotentReplay: true });
+  });
+
+  test("same key with a different payload is a conflict, not a replay", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "10.00");
+    await submit(bet);
+    await expect(submit({ ...bet, money: brl("11.00") })).rejects.toBeInstanceOf(IdempotencyConflictError);
+    await expect(submit({ ...bet, roundId: "another-round" })).rejects.toBeInstanceOf(IdempotencyConflictError);
+    // "10.0" normalizes to "10.00": same payload.
+    expect((await submit({ ...bet, money: Money.from({ amount: "10.0", currency: "BRL" }) })).result.idempotentReplay).toBe(true);
+  });
+
+  test("same provider transaction under another key is a conflict", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "10.00");
+    await submit(bet);
+    await expect(submit({ ...bet, idempotencyKey: `other:${bet.externalTransactionId}` })).rejects.toBeInstanceOf(
+      ExternalTransactionConflictError,
+    );
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ debits: 1 });
+  });
+});
+
+describe("out-of-order references (PENDING_REFERENCE)", () => {
+  test("a REFUND that arrives before its BET is parked, then applied by the worker", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const bet = wager(w, "BET", "20.00");
+    const refund = wager(w, "REFUND", "20.00", { referenceExternalTransactionId: bet.externalTransactionId });
+
+    const parked = await submit(refund);
+    expect(parked.result).toMatchObject({ status: "PENDING_REFERENCE", balance: { amount: "100.00" } });
+    expect(await outboxEvents([parked.result.transactionId!])).toEqual(["WagerTransactionPendingReference"]);
+
+    await submit(bet);
+    // The BET woke the dependent up: due right now.
+    const claims = await h.app.pendingReferenceQueue.claimDue(50, 5_000);
+    expect(claims.map((c) => c.transactionId)).toContain(parked.result.transactionId!);
+    expect(await h.app.resolvePendingReference.execute(parked.result.transactionId!, "c")).toBe("resolved");
+
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", entries: 3 });
+    const replay = await submit(refund);
+    expect(replay.result).toMatchObject({ status: "PROCESSED", idempotentReplay: true });
+  });
+
+  test("a reference that never arrives ends REJECTED with REFERENCE_NOT_FOUND and an event", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const rollback = wager(w, "ROLLBACK", "5.00", { referenceExternalTransactionId: "never-sent" });
+    const parked = await submit(rollback);
+    const id = parked.result.transactionId!;
+
+    // Policy in the harness: 3 attempts.
+    const results = [];
+    for (let i = 0; i < 3; i++) results.push(await h.app.resolvePendingReference.execute(id, "c"));
+    expect(results).toEqual(["rescheduled", "rescheduled", "rejected"]);
+
+    const [row] = await h.ds.query(`SELECT status, failure_code FROM wager_transactions WHERE id = $1`, [id]);
+    expect(row).toEqual({ status: "REJECTED", failure_code: "REFERENCE_NOT_FOUND" });
+    expect(await outboxEvents([id])).toEqual(["WagerTransactionPendingReference", "WagerTransactionRejected"]);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", entries: 1 });
+  });
+});
+
+describe("ledger read side", () => {
+  test("cursor pagination is stable and covers every entry once", async () => {
+    const w = await openWallet(h.app, "100.00");
+    for (let i = 0; i < 7; i++) await submit(wager(w, "BET", "1.00"));
+    const seen: number[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await h.app.queries.ledger(w.id, cursor, 3);
+      seen.push(...page.items.map((e) => e.walletVersion));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    await expect(h.app.queries.ledger(w.id, "garbage", 3)).rejects.toMatchObject({ code: "INVALID_PAYLOAD" });
+  });
+});
+
+describe("reconciliation", () => {
+  test("consistent wallet", async () => {
+    const w = await openWallet(h.app, "100.00");
+    await submit(wager(w, "BET", "12.34"));
+    expect(await h.app.reconcileWallet.execute(w.id)).toEqual({
+      walletId: w.id,
+      storedBalance: { amount: "87.66", currency: "BRL" },
+      calculatedBalance: { amount: "87.66", currency: "BRL" },
+      difference: { amount: "0.00", currency: "BRL" },
+      consistent: true,
+      checkedEntries: 2,
+      issues: [],
+    });
+  });
+
+  test("a tampered balance is reported, logged and counted, never corrected", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const tamper = async (sql: string) => {
+      const runner = h.ds.createQueryRunner();
+      await runner.connect();
+      try {
+        // Bypasses the integrity triggers for this session only (superuser),
+        // which is exactly the kind of out-of-band write reconciliation exists for.
+        await runner.query("SET session_replication_role = replica");
+        await runner.query(sql, [w.id]);
+      } finally {
+        await runner.query("RESET session_replication_role");
+        await runner.release();
+      }
+    };
+    await tamper(`UPDATE wallets SET balance = 150.00 WHERE id = $1`);
+
+    const before = await metricValue(h.metrics, "wagering_reconciliations_total", { result: "divergent" });
+    const report = await h.app.reconcileWallet.execute(w.id);
+    expect(report).toMatchObject({
+      consistent: false,
+      storedBalance: { amount: "150.00" },
+      calculatedBalance: { amount: "100.00" },
+      difference: { amount: "50.00" },
+    });
+    expect(report.issues).toEqual(["BALANCE_MISMATCH", "LAST_ENTRY_MISMATCH"]);
+    expect(await metricValue(h.metrics, "wagering_reconciliations_total", { result: "divergent" })).toBe(before + 1);
+    expect(h.logs.some((l) => l.msg === "wallet reconciliation found a divergence" && l.walletId === w.id)).toBe(true);
+    const [still] = await h.ds.query(`SELECT balance::text FROM wallets WHERE id = $1`, [w.id]);
+    expect(still.balance).toBe("150.00");
+
+    await tamper(`UPDATE wallets SET balance = 100.00 WHERE id = $1`);
+    expect((await h.app.reconcileWallet.execute(w.id)).consistent).toBe(true);
+  });
+});
