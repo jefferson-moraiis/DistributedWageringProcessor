@@ -58,8 +58,9 @@ export async function startDataSource(overrides: Partial<Parameters<typeof creat
 /**
  * The invariant every test ends with:
  *   wallet.balance == balance rebuilt from the ledger, for every wallet,
- * plus: the last entry's balance_after equals the balance, versions have no
- * gaps, and every PROCESSED balance-affecting transaction has exactly one entry.
+ * plus: the last entry's balance_after equals the balance, every entry chains
+ * to the previous one (versions 1..n, balance_before = previous balance_after),
+ * and every PROCESSED balance-affecting transaction has exactly one entry.
  */
 export async function assertGlobalLedgerInvariant(ds: DataSource): Promise<void> {
   const mismatched = await ds.query(`
@@ -80,6 +81,20 @@ export async function assertGlobalLedgerInvariant(ds: DataSource): Promise<void>
       ) last ON true
      WHERE last.balance_after <> w.balance OR last.wallet_version <> w.version`);
   expect(lastEntryMismatch).toEqual([]);
+
+  // Every entry continues the previous one: versions 1, 2, 3... with no gap,
+  // and balance_before equal to the previous balance_after (TST-01).
+  const brokenChain = await ds.query(`
+    SELECT wallet_id, wallet_version FROM (
+      SELECT wallet_id, wallet_version, balance_before,
+             lag(balance_after)  OVER (PARTITION BY wallet_id ORDER BY wallet_version) AS prev_after,
+             row_number()        OVER (PARTITION BY wallet_id ORDER BY wallet_version) AS position
+        FROM wallet_ledger_entries
+    ) e
+     WHERE e.wallet_version <> e.position
+        OR (e.prev_after IS NOT NULL AND e.balance_before <> e.prev_after)
+        OR (e.prev_after IS NULL AND e.balance_before <> 0)`);
+  expect(brokenChain).toEqual([]);
 
   const orphanProcessed = await ds.query(`
     SELECT t.id FROM wager_transactions t

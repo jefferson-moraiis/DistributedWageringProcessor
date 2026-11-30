@@ -198,7 +198,15 @@ describe("operations", () => {
     expect(html).toContain("/openapi.json");
   });
 
-  test("metrics are exposed in Prometheus format", async () => {
+  test("metrics are exposed in Prometheus format, and a replay moves the duplicate counter", async () => {
+    // Its own stimulus (TST-01): passes alone, not only after other tests produced traffic.
+    const w = await api.createWallet("10.00");
+    const body = bet(w, "1.00");
+    expect((await api.submit(body)).status).toBe(201);
+    const before = await instance.metric("wagering_duplicates_total", { layer: "idempotency_key" });
+    expect((await api.submit(body)).status).toBe(200);
+    expect(await instance.metric("wagering_duplicates_total", { layer: "idempotency_key" })).toBe(before + 1);
+
     const text = await (await fetch(`${instance.url}/metrics`)).text();
     for (const name of [
       "wagering_transactions_total",
@@ -209,7 +217,6 @@ describe("operations", () => {
     ]) {
       expect(text).toContain(name);
     }
-    expect(await instance.metric("wagering_duplicates_total", { layer: "idempotency_key" })).toBeGreaterThanOrEqual(1);
   });
 
   test("logs are JSON with request and correlation ids and carry no monetary values", async () => {
