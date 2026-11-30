@@ -56,6 +56,8 @@ bun run dev                           # uma instância em :3000, com watch
 | `bun run test:load` | teste de carga contra o compose (veja abaixo) |
 | `bun run migration:run` / `migration:revert` / `migration:show` | migrations versionadas e reversíveis |
 
+O serviço conecta ao banco como `wagering_app`, um papel com permissões mínimas (sem DELETE, TRUNCATE nem DDL). O serviço `migrate` aplica as migrations como dono do schema e concede esse papel em seguida. No `bun run dev` local, o `.env.example` usa o usuário `postgres` por simplicidade. Para testar com o papel restrito, rode `RUNTIME_DB_PASSWORD=wagering_app bun scripts/migrate.ts grant` e troque o usuário da URL. Todas as portas do compose ficam em `127.0.0.1`.
+
 Os testes de integração e de concorrência precisam de `docker compose up -d postgres sqs`. Eles usam o banco `wagering_test`, criado pelo `infra/postgres/init.sql`, e recriam o schema pelas próprias migrations. Cada teste cria as próprias filas SQS isoladas. Os logs das instâncias que os testes sobem ficam em `test/.logs/`.
 
 ## API
@@ -91,7 +93,7 @@ curl -s localhost:3000/wagering/transactions \
 ### Rastreio de requisições
 
 - **`requestId`:** toda resposta tem o header `X-Request-Id`. Ele nasce no nginx (ou vem do cliente) e é a chave da observabilidade: está em todas as linhas de log da requisição, gravado na transação, em todos os eventos que ela gera e nos workers que a concluem depois.
-- **`PENDING`:** a transação é gravada como `PENDING` assim que chega, antes de ser aplicada. Se o processo cair no meio, ela continua visível até ser concluída, seja por um reenvio com a mesma `Idempotency-Key`, seja pelo worker de transações travadas.
+- **`PENDING`:** pelo HTTP, a transação é gravada como `PENDING` assim que chega, antes de ser aplicada. Se o processo cair no meio, ela continua visível até ser concluída, seja por um reenvio com a mesma `Idempotency-Key`, seja pelo worker de transações travadas. Pela fila, a própria mensagem é o registro durável até o ack, e a recuperação é a redelivery.
 
 ```bash
 curl -si localhost:3000/wagering/transactions … | grep -i x-request-id   # x-request-id: 90c3a0af…
@@ -171,6 +173,8 @@ No final, ele reconcilia **todas** as wallets usadas e falha se alguma divergir.
 - 32 usuários virtuais por 30 s, mix padrão.
 
 Rodei a carga com os dois emuladores suportados, com o stack zerado (`docker compose down -v`) antes de cada rodada.
+
+A tabela é da revisão `5fad79d`. Depois das correções da auditoria (papel restrito no banco, rejeição durável para wallet inexistente, dois eventos na abertura), rodei uma carga curta de 10 s com o MiniStack: 365 req/s, 0% de erro e 201/201 wallets consistentes.
 
 | | MiniStack (padrão) | LocalStack 4.12 |
 |---|---|---|
