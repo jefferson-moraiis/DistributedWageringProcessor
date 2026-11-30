@@ -4,7 +4,7 @@ import { computeWagerPayloadHash } from "../../src/application/wagering/wager-co
 import { grantRuntimeRole } from "../../src/infrastructure/persistence/runtime-role";
 import { Api, newId } from "../support/api";
 import { assertGlobalLedgerInvariant } from "../support/db";
-import { TEST_ENV } from "../support/env";
+import { ROOT, TEST_ENV } from "../support/env";
 import { Harness, httpCtx, startHarness, wager } from "../support/harness";
 import { Instance, startInstance, waitFor } from "../support/instances";
 import { createIsolatedQueues, deleteQueues, IsolatedQueues, sendWagerMessage, testSqsClient } from "../support/sqs";
@@ -75,6 +75,28 @@ describe("runtime role privileges", () => {
     expect(await refused(`UPDATE unknown_wallet_rejections SET kind = kind`)).toBe("42501");
     expect(await refused(`CREATE TABLE intruder (id int)`)).toBe("42501");
     expect(await refused(`ALTER TABLE wallets DISABLE TRIGGER ALL`)).toBe("42501");
+  });
+});
+
+describe("the role the running service actually uses", () => {
+  test("every database session the instance opened is the runtime role, not the schema owner", async () => {
+    const rows = await h.ds.query(
+      `SELECT DISTINCT usename FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1`,
+      ["wagering-runtime-role"],
+    );
+    expect(rows).toEqual([{ usename: ROLE }]);
+  });
+
+  test("compose connects the app as the role the migrate service grants, never as the migrator", async () => {
+    const compose = Bun.YAML.parse(await Bun.file(`${ROOT}docker-compose.yml`).text()) as {
+      services: Record<string, { environment: Record<string, string>; command?: string[] }>;
+    };
+    const app = new URL(compose.services.app!.environment.DATABASE_URL!);
+    const migrate = compose.services.migrate!;
+    expect(migrate.command?.join(" ")).toContain("scripts/migrate.ts grant");
+    expect(app.username).toBe(migrate.environment.RUNTIME_DB_ROLE!);
+    expect(app.password).toBe(migrate.environment.RUNTIME_DB_PASSWORD!);
+    expect(app.username).not.toBe(new URL(migrate.environment.DATABASE_URL!).username);
   });
 });
 
