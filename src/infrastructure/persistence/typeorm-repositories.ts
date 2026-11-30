@@ -7,18 +7,21 @@ import {
   OutboxRepository,
   ReadScope,
   TransactionScope,
+  UnknownWalletRejectionRepository,
   WagerTransactionRepository,
   WalletRepository,
 } from "../../application/ports";
 import { WalletLedgerEntry } from "../../domain/ledger/wallet-ledger-entry";
 import { InboxMessage } from "../../domain/messaging/inbox-message";
 import { OutboxMessage } from "../../domain/messaging/outbox-message";
+import { UnknownWalletRejection } from "../../domain/wagering/unknown-wallet-rejection";
 import { WagerTransaction } from "../../domain/wagering/wager-transaction";
 import { Wallet } from "../../domain/wallet/wallet";
 import {
   InboxMessageSchema,
   LedgerEntrySchema,
   OutboxMessageSchema,
+  UnknownWalletRejectionSchema,
   WagerTransactionRecord,
   WagerTransactionSchema,
   WalletRecord,
@@ -30,6 +33,8 @@ import {
   outboxToRecord,
   recordToInbox,
   recordToLedger,
+  recordToRejection,
+  rejectionToRecord,
   recordToTransaction,
   recordToWallet,
   transactionToRecord,
@@ -268,6 +273,29 @@ export class TypeOrmOutboxRepository implements OutboxRepository {
   }
 }
 
+export class TypeOrmUnknownWalletRejectionRepository implements UnknownWalletRejectionRepository {
+  constructor(private readonly m: EntityManager) {}
+
+  private get repo() {
+    return this.m.getRepository(UnknownWalletRejectionSchema);
+  }
+
+  async findByIdempotencyKey(key: string): Promise<UnknownWalletRejection | undefined> {
+    const r = await this.repo.findOneBy({ idempotencyKey: key });
+    return r ? recordToRejection(r) : undefined;
+  }
+
+  async findByExternalId(providerId: string, externalTransactionId: string): Promise<UnknownWalletRejection | undefined> {
+    const r = await this.repo.findOneBy({ providerId, externalTransactionId });
+    return r ? recordToRejection(r) : undefined;
+  }
+
+  async insertIfAbsent(rejection: UnknownWalletRejection): Promise<boolean> {
+    const result = await this.repo.createQueryBuilder().insert().values(rejectionToRecord(rejection)).orIgnore().returning(["id"]).execute();
+    return (result.raw as unknown[]).length === 1;
+  }
+}
+
 export function transactionScope(m: EntityManager, metrics: Metrics): TransactionScope {
   return {
     wallets: new TypeOrmWalletRepository(m, metrics),
@@ -275,6 +303,7 @@ export function transactionScope(m: EntityManager, metrics: Metrics): Transactio
     ledger: new TypeOrmLedgerRepository(m),
     inbox: new TypeOrmInboxRepository(m),
     outbox: new TypeOrmOutboxRepository(m),
+    rejections: new TypeOrmUnknownWalletRejectionRepository(m),
   };
 }
 

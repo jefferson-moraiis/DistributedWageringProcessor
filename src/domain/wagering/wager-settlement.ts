@@ -77,6 +77,13 @@ export function settleWagerTransaction(input: SettlementInput): SettlementOutcom
     tx.reject(code, at, wallet.balance);
     return { type: "rejected", code };
   }
+  // A valid credit can still overflow the balance column: decide it here, so
+  // it is a stable, auditable rejection instead of an error that leaves the
+  // transaction PENDING and is retried forever (SOL-05).
+  if (direction === LedgerDirection.Credit && !wallet.canCredit(tx.money)) {
+    tx.reject(FailureCode.BalanceLimitExceeded, at, wallet.balance);
+    return { type: "rejected", code: FailureCode.BalanceLimitExceeded };
+  }
 
   const ledgerEntry = wallet.move(direction, {
     ledgerEntryId: input.ledgerEntryId,

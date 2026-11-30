@@ -2,6 +2,7 @@ import {
   InboxRepository,
   LedgerRepository,
   OutboxRepository,
+  UnknownWalletRejectionRepository,
   WagerTransactionRepository,
   WalletRepository,
 } from "./repositories";
@@ -12,6 +13,7 @@ export interface TransactionScope {
   ledger: LedgerRepository;
   inbox: InboxRepository;
   outbox: OutboxRepository;
+  rejections: UnknownWalletRejectionRepository;
 }
 
 /**

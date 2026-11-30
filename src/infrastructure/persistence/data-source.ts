@@ -4,12 +4,14 @@ import { CreateFinancialCore1764374400000 } from "./migrations/1764374400000-Cre
 import { CreateMessaging1764374460000 } from "./migrations/1764374460000-CreateMessaging";
 import { AddIntegrityGuards1764374520000 } from "./migrations/1764374520000-AddIntegrityGuards";
 import { AddRequestTracking1764374580000 } from "./migrations/1764374580000-AddRequestTracking";
+import { AddUnknownWalletRejections1764374640000 } from "./migrations/1764374640000-AddUnknownWalletRejections";
 
 export const MIGRATIONS = [
   CreateFinancialCore1764374400000,
   CreateMessaging1764374460000,
   AddIntegrityGuards1764374520000,
   AddRequestTracking1764374580000,
+  AddUnknownWalletRejections1764374640000,
 ];
 
 export interface DatabaseOptions {

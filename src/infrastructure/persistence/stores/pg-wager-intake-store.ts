@@ -30,8 +30,12 @@ export class PgWagerIntakeStore implements WagerIntakeStore {
            id, provider_id, external_transaction_id, idempotency_key, payload_hash, wallet_id, player_id,
            round_id, game_id, kind, amount, currency, reference_external_transaction_id, status,
            reference_attempts, created_at, updated_at, request_id)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
-          WHERE EXISTS (SELECT 1 FROM wallets WHERE id = $6)
+         SELECT $1, $2::varchar, $3::varchar, $4::varchar, $5, $6::uuid, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+          WHERE EXISTS (SELECT 1 FROM wallets WHERE id = $6::uuid)
+            -- a key already decided as WALLET_NOT_FOUND stays decided (IDEM-01)
+            AND NOT EXISTS (SELECT 1 FROM unknown_wallet_rejections
+                             WHERE idempotency_key = $4::varchar
+                                OR (provider_id = $2::varchar AND external_transaction_id = $3::varchar))
          ON CONFLICT DO NOTHING
          RETURNING id`,
         [

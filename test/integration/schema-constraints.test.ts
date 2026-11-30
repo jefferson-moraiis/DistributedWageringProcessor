@@ -169,6 +169,20 @@ describe("wager transactions", () => {
 });
 
 describe("outbox", () => {
+  test("an unknown-wallet rejection is recorded once per key and never edited", async () => {
+    const ghost = { id: uuid(), playerId: uuid() };
+    const cmd = wager(ghost, "BET", "1.00");
+    await h.app.submitWager.execute(cmd, httpCtx());
+    const insert = (key: string, ext: string) =>
+      `INSERT INTO unknown_wallet_rejections (id, provider_id, external_transaction_id, idempotency_key, payload_hash, wallet_id,
+         player_id, kind, failure_code, created_at)
+       VALUES ('${uuid()}', 'provider-a', '${ext}', '${key}', '${"c".repeat(64)}', '${ghost.id}', '${ghost.playerId}', 'BET', 'WALLET_NOT_FOUND', now())`;
+    await expectRefused(insert(cmd.idempotencyKey, `other-${uuid()}`), "23505", "uwr_idempotency_key_uq");
+    await expectRefused(insert(`other-${uuid()}`, cmd.externalTransactionId), "23505", "uwr_provider_external_uq");
+    await expectRefused(`UPDATE unknown_wallet_rejections SET kind = 'WIN' WHERE idempotency_key = '${cmd.idempotencyKey}'`, "23001");
+    await expectRefused(`DELETE FROM unknown_wallet_rejections WHERE idempotency_key = '${cmd.idempotencyKey}'`, "23001");
+  });
+
   test("a published event cannot be edited or unpublished", async () => {
     const id = uuid();
     await pg.query(

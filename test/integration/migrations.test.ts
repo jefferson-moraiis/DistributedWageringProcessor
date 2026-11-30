@@ -46,11 +46,13 @@ describe("migrations", () => {
       "CreateMessaging1764374460000",
       "AddIntegrityGuards1764374520000",
       "AddRequestTracking1764374580000",
+      "AddUnknownWalletRejections1764374640000",
     ]);
     expect(await tables()).toEqual([
       "inbox_messages",
       "outbox_messages",
       "schema_migrations",
+      "unknown_wallet_rejections",
       "wager_transactions",
       "wallet_ledger_entries",
       "wallets",

@@ -40,9 +40,14 @@ export class WalletLedgerEntry {
     public readonly balanceBefore: Money,
     public readonly balanceAfter: Money,
     public readonly walletVersion: number,
-    public readonly createdAt: Date,
+    /** Kept as epoch milliseconds: a Date is mutable, so it is copied in and out (SOL-07). */
+    private readonly createdAtMs: number,
   ) {
     Object.freeze(this);
+  }
+
+  get createdAt(): Date {
+    return new Date(this.createdAtMs);
   }
 
   /** Validates the arithmetic: balanceBefore ± money === balanceAfter. */
@@ -94,7 +99,7 @@ export class WalletLedgerEntry {
       props.balanceBefore,
       props.balanceAfter,
       props.walletVersion,
-      props.createdAt,
+      props.createdAt.getTime(),
     );
   }
 }

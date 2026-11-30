@@ -3,6 +3,7 @@ import { OutboxMessage } from "../../domain/messaging/outbox-message";
 import { WagerTransactionRejected } from "../../domain/wagering/events";
 import { FailureCode } from "../../domain/wagering/failure-code";
 import { ReferenceRetryPolicy } from "../../domain/wagering/reference-retry-policy";
+import { UnknownWalletRejection } from "../../domain/wagering/unknown-wallet-rejection";
 import { WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
 import { ExternalTransactionConflictError, IdempotencyConflictError, InboxPayloadConflictError } from "../errors";
 import { Clock, IdGenerator, Logger, Metrics, TransactionScope, UnitOfWork } from "../ports";
@@ -105,11 +106,19 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
       if (stored && !stored.matchesPayload(payloadHash)) {
         throw new IdempotencyConflictError(stored.idempotencyKey);
       }
-      if (!stored && (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId))) {
-        throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
+      if (!stored) {
+        // A key already decided as WALLET_NOT_FOUND replays that decision (IDEM-01).
+        const rejected = await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey);
+        if (rejected) return this.rejectionReplay(rejected, payloadHash);
+        if (
+          (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId)) ||
+          (await scope.rejections.findByExternalId(cmd.providerId, cmd.externalTransactionId))
+        ) {
+          throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
+        }
       }
       if (!wallet) {
-        return this.rejectUnknownWallet(scope, cmd, ctx, now);
+        return this.rejectUnknownWallet(scope, cmd, payloadHash, ctx, now);
       }
 
       // Normally the PENDING row from intake; a fresh one only if the wallet
@@ -120,13 +129,37 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
     });
   }
 
-  /** Nothing to attach a transaction row to (FK): the rejection is recorded as an event only. */
+  /**
+   * No wallet, so no WagerTransaction row (FK). The decision is recorded in
+   * unknown_wallet_rejections, in the same SQL transaction as its event, so
+   * it is made once per key: there is no wallet row to lock, so concurrent
+   * identical requests are serialized by the unique index instead — the
+   * loser's insert waits for the winner, finds its row and replays it.
+   */
   private async rejectUnknownWallet(
     scope: TransactionScope,
     cmd: WagerCommand,
+    payloadHash: string,
     ctx: ExecutionContext,
     now: Date,
   ): Promise<ObservedAttempt> {
+    const rejection = UnknownWalletRejection.record({
+      id: this.deps.ids.next(),
+      providerId: cmd.providerId,
+      externalTransactionId: cmd.externalTransactionId,
+      idempotencyKey: cmd.idempotencyKey,
+      payloadHash,
+      walletId: cmd.walletId,
+      playerId: cmd.playerId,
+      kind: cmd.kind,
+      requestId: ctx.requestId,
+      createdAt: now,
+    });
+    if (!(await scope.rejections.insertIfAbsent(rejection))) {
+      const winner = await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey);
+      if (winner) return this.rejectionReplay(winner, payloadHash);
+      throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
+    }
     await scope.outbox.enqueue([
       OutboxMessage.enqueue(
         WagerTransactionRejected.unpersisted(
@@ -148,6 +181,11 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
     return { result: unknownWalletResult(false), duplicateMessage: false, decided: true };
   }
 
+  private rejectionReplay(rejection: UnknownWalletRejection, payloadHash: string): ObservedAttempt {
+    if (!rejection.matchesPayload(payloadHash)) throw new IdempotencyConflictError(rejection.idempotencyKey);
+    return { result: unknownWalletResult(true), duplicateMessage: false, decided: false };
+  }
+
   /** Inbox hit: the effects of this exact message are already committed. */
   private async duplicateDelivery(scope: TransactionScope, cmd: WagerCommand, inbox: InboxContext): Promise<ObservedAttempt> {
     const recorded = await scope.inbox.find(inbox.consumerName, inbox.messageId);
@@ -155,6 +193,7 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
       throw new InboxPayloadConflictError(inbox.messageId);
     }
     const stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
+    // No row of either kind: a message decided before rejections were recorded.
     const result = stored ? toWagerResult(stored, true) : unknownWalletResult(true);
     return { result, duplicateMessage: true, decided: false };
   }

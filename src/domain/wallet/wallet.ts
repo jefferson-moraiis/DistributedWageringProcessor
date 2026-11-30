@@ -127,6 +127,12 @@ export class Wallet {
     return !this._balance.isLessThan(money);
   }
 
+  /** False when the credit would take the balance past the largest persistable amount. */
+  canCredit(money: Money): boolean {
+    this.assertSameCurrency(money);
+    return this._balance.canAdd(money);
+  }
+
   debit(movement: BalanceMovement): WalletLedgerEntry {
     this.assertMovable(movement.money);
     if (!this.canDebit(movement.money)) {

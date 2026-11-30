@@ -82,6 +82,13 @@ export class Money {
     return Money.checked(this.minorUnits + other.minorUnits, this.currency);
   }
 
+  /** False when `this + other` would leave the representable range (it never throws). */
+  canAdd(other: Money): boolean {
+    this.assertSameCurrency(other);
+    const sum = this.minorUnits + other.minorUnits;
+    return (sum < 0n ? -sum : sum) <= MAX_MINOR_UNITS;
+  }
+
   subtract(other: Money): Money {
     this.assertSameCurrency(other);
     return Money.checked(this.minorUnits - other.minorUnits, this.currency);

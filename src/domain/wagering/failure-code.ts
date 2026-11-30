@@ -27,6 +27,8 @@ export enum FailureCode {
   ReferenceAlreadyReversed = "REFERENCE_ALREADY_REVERSED",
   /** REFUND/ROLLBACK amount differs from the referenced amount (partial reversal is out of scope). */
   ReversalAmountMismatch = "REVERSAL_AMOUNT_MISMATCH",
+  /** The credit would take the balance past the largest persistable amount (numeric(20,2)). */
+  BalanceLimitExceeded = "BALANCE_LIMIT_EXCEEDED",
 
   // ---- permanent infrastructure failures (status FAILED) ------------------
   /** The queue delivered the message more times than allowed and every attempt failed transiently. */
@@ -56,6 +58,7 @@ export const FAILURE_CODES: Readonly<Record<FailureCode, FailureCodeDescriptor>>
   [FailureCode.ReferenceNotProcessed]: { category: "business", providerAction: "do-not-resend" },
   [FailureCode.ReferenceAlreadyReversed]: { category: "business", providerAction: "do-not-resend" },
   [FailureCode.ReversalAmountMismatch]: { category: "business", providerAction: "fix-payload" },
+  [FailureCode.BalanceLimitExceeded]: { category: "business", providerAction: "do-not-resend" },
   [FailureCode.ProcessingRetriesExhausted]: { category: "infrastructure", providerAction: "resend-as-new-transaction" },
 };
 

@@ -181,7 +181,40 @@ export const OutboxMessageSchema = new EntitySchema<OutboxMessageRecord>({
   },
 });
 
+export interface UnknownWalletRejectionRecord {
+  id: string;
+  providerId: string;
+  externalTransactionId: string;
+  idempotencyKey: string;
+  payloadHash: string;
+  walletId: string;
+  playerId: string;
+  kind: string;
+  failureCode: string;
+  requestId: string | null;
+  createdAt: Date;
+}
+
+export const UnknownWalletRejectionSchema = new EntitySchema<UnknownWalletRejectionRecord>({
+  name: "UnknownWalletRejection",
+  tableName: "unknown_wallet_rejections",
+  columns: {
+    id: { type: "uuid", primary: true },
+    providerId: { name: "provider_id", type: "varchar", length: 64 },
+    externalTransactionId: { name: "external_transaction_id", type: "varchar", length: 128 },
+    idempotencyKey: { name: "idempotency_key", type: "varchar", length: 255 },
+    payloadHash: { name: "payload_hash", type: "char", length: 64 },
+    walletId: { name: "wallet_id", type: "uuid" },
+    playerId: { name: "player_id", type: "uuid" },
+    kind: { type: "varchar", length: 16 },
+    failureCode: { name: "failure_code", type: "varchar", length: 64 },
+    requestId: { name: "request_id", type: "varchar", length: 128, nullable: true },
+    createdAt: { name: "created_at", ...tstz },
+  },
+});
+
 export const ENTITY_SCHEMAS = [
+  UnknownWalletRejectionSchema,
   WalletSchema,
   WagerTransactionSchema,
   LedgerEntrySchema,

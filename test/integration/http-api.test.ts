@@ -111,6 +111,9 @@ describe("HTTP status contract", () => {
     const byExternal = await api.transactionByExternalId("provider-a", body.externalTransactionId);
     expect(byExternal.body).toMatchObject({ status: "PROCESSED", balance: { amount: "40.00" } });
     expect((await api.request("GET", `/providers/provider-a/wagering/transactions/nope`)).status).toBe(404);
+    // A4-F07: the same identifier limits as the POST, so a malformed id is a 400, not a lookup.
+    expect((await api.request("GET", `/providers/${"p".repeat(65)}/wagering/transactions/x`)).status).toBe(400);
+    expect((await api.request("GET", `/providers/provider-a/wagering/transactions/${"e".repeat(129)}`)).status).toBe(400);
 
     const page1 = await api.request<{ items: { walletVersion: number }[]; nextCursor: string | null }>(
       "GET",

@@ -35,7 +35,18 @@ describe("wallet opening", () => {
     expect(await walletSnapshot(h.ds, w.id)).toEqual({ balance: "1000.00", version: 1, entries: 1, debits: 0, credits: 1 });
     const [opening] = await h.ds.query(`SELECT kind, status, provider_id FROM wager_transactions WHERE wallet_id = $1`, [w.id]);
     expect(opening).toEqual({ kind: "OPENING", status: "PROCESSED", provider_id: "internal" });
-    expect(await outboxEvents([w.id])).toEqual(["WalletBalanceChanged"]);
+    // EVT-01: the OPENING is a processed transaction too, so both events go out, in the same commit.
+    const [{ id: openingId }] = await h.ds.query(`SELECT id FROM wager_transactions WHERE wallet_id = $1`, [w.id]);
+    expect(await outboxEvents([w.id, openingId])).toEqual(["WagerTransactionProcessed", "WalletBalanceChanged"]);
+  });
+
+  test("OBS-01: the OPENING counter moves only when an OPENING transaction exists", async () => {
+    const opened = () => metricValue(h.metrics, "wagering_transactions_total", { kind: "OPENING", status: "PROCESSED" });
+    const before = await opened();
+    await openWallet(h.app, "0.00");
+    expect(await opened()).toBe(before);
+    await openWallet(h.app, "1.00");
+    expect(await opened()).toBe(before + 1);
   });
 
   test("zero initial balance: no transaction, no entry", async () => {
@@ -351,6 +362,77 @@ describe("intake status (PENDING) and interrupted requests", () => {
     const failed = await h.app.queries.transaction(pending.id);
     expect(failed).toMatchObject({ status: "FAILED", failureCode: FailureCode.ProcessingRetriesExhausted });
     expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
+  });
+});
+
+describe("unknown wallet: one durable decision per key (IDEM-01)", () => {
+  const ghost = () => ({ id: Bun.randomUUIDv7(), playerId: Bun.randomUUIDv7() });
+  const rejections = async (cmd: WagerCommand) =>
+    (await outboxEvents([`${cmd.providerId}:${cmd.externalTransactionId}`])).filter((e) => e === "WagerTransactionRejected").length;
+  const sqsCtx = (messageId: string) => ({
+    ...httpCtx(),
+    source: "sqs" as const,
+    inbox: { consumerName: "idem-01", messageId, payloadHash: messageId.padEnd(64, "0").slice(0, 64) },
+  });
+
+  test("HTTP: the same key replays the first rejection; one event", async () => {
+    const cmd = wager(ghost(), "BET", "10.00");
+    const first = await submit(cmd);
+    expect(first.result).toEqual({
+      transactionId: null,
+      status: WagerTransactionStatus.Rejected,
+      balance: null,
+      failureCode: FailureCode.WalletNotFound,
+      idempotentReplay: false,
+    });
+    expect((await submit(cmd)).result).toEqual({ ...first.result, idempotentReplay: true });
+    expect(await rejections(cmd)).toBe(1);
+  });
+
+  test("SQS: a new messageId for the same operation is a replay, not a second rejection", async () => {
+    const cmd = wager(ghost(), "BET", "10.00");
+    expect((await h.app.submitWager.execute(cmd, sqsCtx(`m1-${Bun.randomUUIDv7()}`))).result.idempotentReplay).toBe(false);
+    const again = await h.app.submitWager.execute(cmd, sqsCtx(`m2-${Bun.randomUUIDv7()}`));
+    expect(again).toMatchObject({ duplicateMessage: false, result: { failureCode: "WALLET_NOT_FOUND", idempotentReplay: true } });
+    expect(await rejections(cmd)).toBe(1);
+  });
+
+  test("same key with another payload, or the same provider id with another key, is a conflict", async () => {
+    const target = ghost();
+    const cmd = wager(target, "BET", "10.00");
+    await submit(cmd);
+    await expect(submit({ ...cmd, money: brl("11.00") })).rejects.toBeInstanceOf(IdempotencyConflictError);
+    await expect(submit({ ...cmd, idempotencyKey: `other-${cmd.idempotencyKey}` })).rejects.toBeInstanceOf(ExternalTransactionConflictError);
+    expect(await rejections(cmd)).toBe(1);
+  });
+
+  test("concurrent identical requests across channels: one decision, one event", async () => {
+    const cmd = wager(ghost(), "BET", "10.00");
+    const results = await Promise.all([
+      ...Array.from({ length: 8 }, () => submit(cmd)),
+      ...Array.from({ length: 4 }, (_, i) => h.app.submitWager.execute(cmd, sqsCtx(`c${i}-${Bun.randomUUIDv7()}`))),
+    ]);
+    expect(results.filter((r) => !r.result.idempotentReplay)).toHaveLength(1);
+    expect(new Set(results.map((r) => r.result.failureCode))).toEqual(new Set([FailureCode.WalletNotFound]));
+    expect(await rejections(cmd)).toBe(1);
+  });
+});
+
+describe("balance limit (SOL-05)", () => {
+  test("a credit past numeric(20,2) is REJECTED with BALANCE_LIMIT_EXCEEDED, never left PENDING", async () => {
+    const w = await openWallet(h.app, "999999999999999999.99");
+    const win = wager(w, "WIN", "0.01");
+    const first = await submit(win);
+    expect(first.result).toMatchObject({
+      status: "REJECTED",
+      failureCode: "BALANCE_LIMIT_EXCEEDED",
+      balance: { amount: "999999999999999999.99" },
+      idempotentReplay: false,
+    });
+    expect((await submit(win)).result).toEqual({ ...first.result, idempotentReplay: true });
+    const [row] = await h.ds.query(`SELECT status, failure_code FROM wager_transactions WHERE idempotency_key = $1`, [win.idempotencyKey]);
+    expect(row).toEqual({ status: "REJECTED", failure_code: "BALANCE_LIMIT_EXCEEDED" });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "999999999999999999.99", version: 1, entries: 1 });
   });
 });
 

@@ -1,6 +1,6 @@
 import { Money } from "../../domain/money/money";
 import { OutboxMessage } from "../../domain/messaging/outbox-message";
-import { WalletBalanceChanged } from "../../domain/wagering/events";
+import { WagerTransactionProcessed, WalletBalanceChanged } from "../../domain/wagering/events";
 import { WagerTransaction } from "../../domain/wagering/wager-transaction";
 import { Wallet } from "../../domain/wallet/wallet";
 import { sha256OfCanonicalJson } from "../canonical-json";
@@ -37,7 +37,7 @@ export class CreateWalletUseCase implements CreateWallet {
   constructor(private readonly deps: CreateWalletDeps) {}
 
   async execute(cmd: CreateWalletCommand): Promise<Wallet> {
-    const wallet = await this.deps.uow.run(async (scope) => {
+    const { wallet, openingRecorded } = await this.deps.uow.run(async (scope) => {
       const now = this.deps.clock.now();
       const walletId = this.deps.ids.next();
       const opening = cmd.initialBalance.isPositive()
@@ -69,21 +69,26 @@ export class CreateWalletUseCase implements CreateWallet {
         });
         await scope.transactions.insert(tx);
         await scope.ledger.append(openingEntry);
+        const ctx = (eventId: string) => ({
+          eventId,
+          requestId: cmd.requestId,
+          correlationId: cmd.correlationId ?? cmd.requestId,
+          occurredAt: now,
+        });
+        // Like any applied transaction: processed + balance changed, same commit (EVT-01).
         await scope.outbox.enqueue([
-          OutboxMessage.enqueue(
-            WalletBalanceChanged.from(wallet, openingEntry, {
-              eventId: this.deps.ids.next(),
-              requestId: cmd.requestId,
-              correlationId: cmd.correlationId ?? cmd.requestId,
-              occurredAt: now,
-            }),
-          ),
+          OutboxMessage.enqueue(WagerTransactionProcessed.from(tx, ctx(this.deps.ids.next()))),
+          OutboxMessage.enqueue(WalletBalanceChanged.from(wallet, openingEntry, ctx(this.deps.ids.next()))),
         ]);
+        return { wallet, openingRecorded: true };
       }
-      return wallet;
+      return { wallet, openingRecorded: false };
     });
 
-    this.deps.metrics.transactionDecided({ source: "http", kind: "OPENING", status: "PROCESSED" });
+    // After the commit, and only for an OPENING that exists (OBS-01).
+    if (openingRecorded) {
+      this.deps.metrics.transactionDecided({ source: "http", kind: "OPENING", status: "PROCESSED" });
+    }
     this.deps.logger.info("wallet opened", { walletId: wallet.id, currency: wallet.currency });
     return wallet;
   }

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { TransactionQueries } from "../../../application/queries";
 import { TOKENS } from "../../../app/tokens";
 import { parse, token, uuidParam } from "../../contracts/validation";
+import { externalTransactionIdContract, providerIdContract } from "../../contracts/wager.contract";
 import { ProviderAuthGuard } from "../auth/provider-auth.guard";
 import { transactionView } from "./wager-transaction.presenter";
 
@@ -28,6 +29,12 @@ export class WagerTransactionQueriesController {
 
   @Get("providers/:providerId/wagering/transactions/:externalTransactionId")
   async byExternalId(@Param("providerId") providerId: string, @Param("externalTransactionId") externalTransactionId: string) {
-    return transactionView(await this.queries.transactionByExternalId(providerId, externalTransactionId));
+    // Same limits as the POST body (A4-F07): a malformed id is a 400, not a lookup.
+    return transactionView(
+      await this.queries.transactionByExternalId(
+        parse(providerIdContract, providerId, "providerId"),
+        parse(externalTransactionIdContract, externalTransactionId, "externalTransactionId"),
+      ),
+    );
   }
 }

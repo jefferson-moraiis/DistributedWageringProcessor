@@ -1,6 +1,7 @@
 import { WalletLedgerEntry } from "../../domain/ledger/wallet-ledger-entry";
 import { InboxMessage } from "../../domain/messaging/inbox-message";
 import { OutboxMessage } from "../../domain/messaging/outbox-message";
+import { UnknownWalletRejection } from "../../domain/wagering/unknown-wallet-rejection";
 import { WagerTransaction } from "../../domain/wagering/wager-transaction";
 import { Wallet } from "../../domain/wallet/wallet";
 
@@ -29,6 +30,16 @@ export interface WagerTransactionRepository {
   isReversed(transactionId: string): Promise<boolean>;
   /** Makes PENDING_REFERENCE transactions waiting for this one due now. Returns how many. */
   wakeDependents(providerId: string, externalTransactionId: string, walletId: string, at: Date): Promise<number>;
+}
+
+export interface UnknownWalletRejectionRepository {
+  findByIdempotencyKey(key: string): Promise<UnknownWalletRejection | undefined>;
+  findByExternalId(providerId: string, externalTransactionId: string): Promise<UnknownWalletRejection | undefined>;
+  /**
+   * INSERT ... ON CONFLICT DO NOTHING. False: another request already holds
+   * the key or the provider transaction (a concurrent insert is waited for).
+   */
+  insertIfAbsent(rejection: UnknownWalletRejection): Promise<boolean>;
 }
 
 export interface LedgerRepository {

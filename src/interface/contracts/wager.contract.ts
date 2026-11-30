@@ -10,9 +10,13 @@ import {
 } from "../../domain/wagering/wager-transaction";
 import { moneyContract, parse, parseMoney, token } from "./validation";
 
+/** Identifier limits, shared by the POST body and the lookup by provider id. */
+export const providerIdContract = token(64);
+export const externalTransactionIdContract = token(128);
+
 const wagerFields = {
-  providerId: token(64),
-  externalTransactionId: token(128),
+  providerId: providerIdContract,
+  externalTransactionId: externalTransactionIdContract,
   playerId: z.uuid(),
   walletId: z.uuid(),
   roundId: token(128),

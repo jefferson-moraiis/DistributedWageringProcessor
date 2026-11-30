@@ -8,11 +8,14 @@ import {
   WagerTransactionKind,
   WagerTransactionStatus,
 } from "../../domain/wagering/wager-transaction";
+import { UnknownWalletRejection } from "../../domain/wagering/unknown-wallet-rejection";
+import { ExternalWagerKind } from "../../domain/wagering/wager-transaction";
 import { Wallet } from "../../domain/wallet/wallet";
 import {
   InboxMessageRecord,
   LedgerEntryRecord,
   OutboxMessageRecord,
+  UnknownWalletRejectionRecord,
   WagerTransactionRecord,
   WalletRecord,
 } from "./entities";
@@ -163,4 +166,35 @@ export const recordToOutbox = (r: OutboxMessageRecord): OutboxMessage =>
     attempts: r.attempts,
     nextAttemptAt: r.nextAttemptAt,
     publishedAt: r.publishedAt ?? undefined,
+  });
+
+export const rejectionToRecord = (r: UnknownWalletRejection): UnknownWalletRejectionRecord => {
+  const s = r.toState();
+  return {
+    id: s.id,
+    providerId: s.providerId,
+    externalTransactionId: s.externalTransactionId,
+    idempotencyKey: s.idempotencyKey,
+    payloadHash: s.payloadHash,
+    walletId: s.walletId,
+    playerId: s.playerId,
+    kind: s.kind,
+    failureCode: r.failureCode,
+    requestId: s.requestId ?? null,
+    createdAt: s.createdAt,
+  };
+};
+
+export const recordToRejection = (r: UnknownWalletRejectionRecord): UnknownWalletRejection =>
+  UnknownWalletRejection.rehydrate({
+    id: r.id,
+    providerId: r.providerId,
+    externalTransactionId: r.externalTransactionId,
+    idempotencyKey: r.idempotencyKey,
+    payloadHash: r.payloadHash,
+    walletId: r.walletId,
+    playerId: r.playerId,
+    kind: r.kind as ExternalWagerKind,
+    requestId: r.requestId ?? undefined,
+    createdAt: r.createdAt,
   });

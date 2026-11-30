@@ -34,6 +34,7 @@ export class RecordWagerFailureUseCase implements RecordWagerFailure {
         if (!wallet) return false;
         const now = this.deps.clock.now();
 
+        if (await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey)) return false;
         let tx = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
         let isNew = false;
         if (tx) {
