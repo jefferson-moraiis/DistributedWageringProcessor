@@ -5,7 +5,6 @@ import { resetDatabaseOnce } from "../support/db";
 import { Instance, startInstance } from "../support/instances";
 import { createIsolatedQueues, deleteQueues, IsolatedQueues, testSqsClient } from "../support/sqs";
 
-/** The real service (separate process, real PostgreSQL and SQS) over HTTP. */
 let instance: Instance;
 let api: Api;
 let queues: IsolatedQueues;
@@ -111,7 +110,6 @@ describe("HTTP status contract", () => {
     const byExternal = await api.transactionByExternalId("provider-a", body.externalTransactionId);
     expect(byExternal.body).toMatchObject({ status: "PROCESSED", balance: { amount: "40.00" } });
     expect((await api.request("GET", `/providers/provider-a/wagering/transactions/nope`)).status).toBe(404);
-    // A4-F07: the same identifier limits as the POST, so a malformed id is a 400, not a lookup.
     const asProviderA = await bearerFor({ provider: "provider-a" });
     expect((await api.request("GET", `/providers/${"p".repeat(65)}/wagering/transactions/x`, undefined, asProviderA)).status).toBe(400);
     expect((await api.request("GET", `/providers/provider-a/wagering/transactions/${"e".repeat(129)}`)).status).toBe(400);
@@ -203,7 +201,6 @@ describe("operations", () => {
   });
 
   test("metrics are exposed in Prometheus format, and a replay moves the duplicate counter", async () => {
-    // Its own stimulus (TST-01): passes alone, not only after other tests produced traffic.
     const w = await api.createWallet("10.00");
     const body = bet(w, "1.00");
     expect((await api.submit(body)).status).toBe(201);
@@ -237,12 +234,10 @@ describe("operations", () => {
     const lines = readFileSync(instance.logFile, "utf8").trim().split("\n");
     const records = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
     const mine = records.filter((r) => r.requestId === requestId);
-    // The decision and the access log line, both joined by the requestId.
     expect(mine.map((r) => r.msg)).toEqual(expect.arrayContaining(["wager transaction decided", "http request"]));
     expect(mine.every((r) => r.correlationId === correlationId)).toBe(true);
     expect(mine.some((r) => r.walletId === w.id && r.providerId === "provider-a" && r.transactionId)).toBe(true);
     const raw = lines.join("\n");
-    // As JSON string values (timestamps like "12:00:12.345Z" would match a bare substring).
     expect(raw).not.toContain('"77.77"');
     expect(raw).not.toContain('"12.34"');
     expect(raw).not.toContain('"amount"');

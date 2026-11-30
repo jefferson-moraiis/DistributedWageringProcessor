@@ -18,13 +18,6 @@ interface OutboxRow {
   published_at: Date | null;
 }
 
-/**
- * Outbox access for publishers. Several publishers (in several instances)
- * can run at once: `claimDue` hands each one a disjoint batch through
- * FOR UPDATE SKIP LOCKED plus a time-bounded lease. A publisher that dies
- * mid-batch loses its lease and the rows are claimed again by someone else,
- * so an event can be published twice (at-least-once) but never lost.
- */
 export class PgOutboxStore implements OutboxStore {
   constructor(private readonly dataSource: DataSource) {}
 
@@ -48,7 +41,6 @@ export class PgOutboxStore implements OutboxStore {
                     o.next_attempt_at, o.published_at, o.seq`,
           [owner, limit, leaseMs],
         );
-        // RETURNING does not keep the subquery order: restore creation order.
         return rows
           .sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1))
           .map((r) =>

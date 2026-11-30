@@ -10,12 +10,6 @@ import { Logger, Metrics } from "../../application/ports";
 import { LogContext } from "../../infrastructure/observability/logger";
 import { describeError } from "./failure-classifier";
 
-/**
- * The four things the consumer does to a received message, and nothing else:
- * ack, retry later, park in the DLQ, give back. Each one is best effort and
- * logs instead of throwing — SQS redelivery and the redrive policy are the
- * backstop for anything that fails here.
- */
 export class SqsMessageGateway {
   constructor(
     private readonly sqs: SQSClient,
@@ -28,7 +22,6 @@ export class SqsMessageGateway {
     try {
       await this.sqs.send(new DeleteMessageCommand({ QueueUrl: this.queues.queueUrl, ReceiptHandle: message.ReceiptHandle }));
     } catch (error) {
-      // Effects are committed; the redelivery will hit the inbox and be acked then.
       this.logger.warn("sqs ack failed; message will be redelivered and deduplicated", { error: describeError(error) });
     }
   }
@@ -49,7 +42,6 @@ export class SqsMessageGateway {
     }
   }
 
-  /** Copies the message to the DLQ (with reason and requestId), then acks it. False if it could not be parked. */
   async deadLetter(message: Message, reason: string, error: unknown): Promise<boolean> {
     const requestId = LogContext.current().requestId;
     try {
@@ -68,7 +60,6 @@ export class SqsMessageGateway {
         }),
       );
     } catch (e) {
-      // Could not park it: leave it in the queue; the redrive policy is the backstop.
       this.logger.error("could not move message to DLQ", { reason, error: describeError(e) });
       return false;
     }
@@ -79,7 +70,6 @@ export class SqsMessageGateway {
     return true;
   }
 
-  /** Visibility back to 0: the messages are redelivered right away (shutdown, or behind a failed one). */
   async release(messages: Message[]): Promise<void> {
     if (messages.length === 0) return;
     try {

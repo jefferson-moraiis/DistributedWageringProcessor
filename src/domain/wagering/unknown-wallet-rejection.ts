@@ -8,7 +8,6 @@ export interface UnknownWalletRejectionState {
   externalTransactionId: string;
   idempotencyKey: string;
   payloadHash: string;
-  /** The walletId the request named; it does not exist, so there is no FK. */
   walletId: string;
   playerId: string;
   kind: ExternalWagerKind;
@@ -16,15 +15,6 @@ export interface UnknownWalletRejectionState {
   createdAt: Date;
 }
 
-/**
- * The decision for a request whose wallet does not exist (WALLET_NOT_FOUND).
- *
- * A WagerTransaction cannot hold it: its row references the wallet. Without
- * a record of its own, every resend of the same key would be decided again
- * and publish another rejection event (IDEM-01). This record makes the
- * decision durable: same key + same payload replays it, anything else is a
- * conflict, exactly like a stored transaction. Immutable once recorded.
- */
 export class UnknownWalletRejection {
   readonly failureCode = FailureCode.WalletNotFound;
 

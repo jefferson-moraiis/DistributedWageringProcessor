@@ -30,7 +30,6 @@ const schema = z.object({
   SQS_WAIT_TIME_SECONDS: int(10),
   SQS_VISIBILITY_TIMEOUT_SECONDS: int(30),
   SQS_BATCH_SIZE: z.coerce.number().int().min(1).max(10).default(10),
-  /** Deliveries allowed before the consumer moves a message to the DLQ itself. */
   SQS_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(5),
   SQS_RETRY_BASE_SECONDS: int(1),
   SQS_RETRY_MAX_SECONDS: int(60),
@@ -50,7 +49,6 @@ const schema = z.object({
   REFERENCE_RETRY_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),
   REFERENCE_RETRY_TTL_MS: int(15 * 60_000),
 
-  /** A PENDING transaction older than this belongs to an interrupted request and is resumed. */
   STALLED_TRANSACTION_AFTER_MS: int(30_000),
   STALLED_TRANSACTION_POLL_INTERVAL_MS: int(5_000),
   STALLED_TRANSACTION_BATCH_SIZE: z.coerce.number().int().min(1).default(50),
@@ -76,7 +74,6 @@ const schema = z.object({
   ENABLE_PENDING_REFERENCE_WORKER: bool.default(true),
   ENABLE_STALLED_TRANSACTION_WORKER: bool.default(true),
 
-  /** Test-only crash points; ignored when NODE_ENV=production. */
   FAULT_INJECTION: z
     .enum(["none", "crash-after-intake", "crash-after-commit-before-ack", "crash-after-outbox-claim"])
     .default("none"),

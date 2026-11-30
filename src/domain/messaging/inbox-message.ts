@@ -11,11 +11,6 @@ export interface InboxMessageState extends ReceiveInboxProps {
   processedAt?: Date | undefined;
 }
 
-/**
- * Persistent record of a consumed message, keyed by (consumerName, messageId).
- * It is written in the same SQL transaction as the effects of the message, so
- * "row exists" means "effects are committed".
- */
 export class InboxMessage {
   private constructor(
     public readonly messageId: string,

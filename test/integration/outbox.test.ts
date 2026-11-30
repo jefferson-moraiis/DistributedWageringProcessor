@@ -10,10 +10,6 @@ import { OutboxPublisherWorker } from "../../src/infrastructure/workers/outbox-p
 import { Harness, startHarness, uuid } from "../support/harness";
 import { createIsolatedQueues, deleteQueues, drain, IsolatedQueues, testSqsClient } from "../support/sqs";
 
-/**
- * Outbox relay with real PostgreSQL and SQS: concurrent publishers, a
- * publisher that dies holding a lease, and a broker outage.
- */
 let h: Harness;
 let sqs: SQSClient;
 let queues: IsolatedQueues;
@@ -24,8 +20,6 @@ beforeAll(async () => {
   sqs = testSqsClient();
   queues = await createIsolatedQueues(sqs, "outbox");
   store = new PgOutboxStore(h.ds);
-  // Earlier suites leave unpublished events behind; publish them first so
-  // every assertion below is about rows this file created.
   await new OutboxPublisherWorker(store, new SqsEventPublisher(sqs, queues.urls.events), new SystemClock(), h.metrics, quiet(), {
     instanceId: "drain",
     batchSize: 500,
@@ -46,7 +40,6 @@ function quiet() {
   return new JsonLogger({}, "error", () => undefined);
 }
 
-/** Wraps the real SQS publisher and records which worker sent which event. */
 class RecordingPublisher implements EventPublisher {
   readonly sent: string[] = [];
   constructor(private readonly inner: EventPublisher) {}
@@ -93,7 +86,6 @@ describe("transactional outbox", () => {
     const b = new RecordingPublisher(new SqsEventPublisher(sqs, queues.urls.events));
     const run = async (w: OutboxPublisherWorker) => {
       while ((await w.publishBatch()).published > 0) {
-        // keep draining
       }
     };
     await Promise.all([run(worker("publisher-a", a)), run(worker("publisher-b", b))]);
@@ -114,20 +106,18 @@ describe("transactional outbox", () => {
 
   test("a publisher that dies after claiming loses its lease; another one publishes", async () => {
     const ids = await seed(5);
-    // "Dead" publisher: claims with a short lease, then never publishes.
     const claimed = await store.claimDue("dead-publisher", 100, 1_000);
     expect(claimed.map((m) => m.id)).toEqual(expect.arrayContaining(ids));
 
     const survivor = new RecordingPublisher(new SqsEventPublisher(sqs, queues.urls.events));
     await worker("survivor", survivor).publishBatch();
-    expect(survivor.sent.filter((id) => ids.includes(id))).toEqual([]); // lease still held
+    expect(survivor.sent.filter((id) => ids.includes(id))).toEqual([]);
 
     await Bun.sleep(1_200);
     await worker("survivor", survivor).publishBatch();
     expect(survivor.sent.filter((id) => ids.includes(id)).sort()).toEqual([...ids].sort());
     expect((await rows(ids)).every((r) => r.published)).toBe(true);
 
-    // The dead publisher waking up late cannot "re-publish" in the database.
     await store.markPublished(ids, new Date());
     expect((await rows(ids)).every((r) => r.attempts === 1)).toBe(true);
     await drain(sqs, queues.urls.events, 1);

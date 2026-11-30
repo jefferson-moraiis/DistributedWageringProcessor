@@ -1,22 +1,3 @@
-/**
- * bun run test:load
- *
- * Closed-loop HTTP load test against a running deployment (by default the
- * docker compose stack: 3 instances behind nginx on :3000) plus PostgreSQL
- * for the outbox-lag measurement.
- *
- *   BASE_URL       http://localhost:3000
- *   DATABASE_URL   postgres://postgres:postgres@localhost:5432/wagering
- *   DURATION_S     30       measured phase length
- *   CONCURRENCY    32       in-flight requests (virtual users)
- *   WALLETS        200      cold wallets (spread load)
- *   HOT_SHARE      0.2      fraction of requests aimed at a single hot wallet
- *   REPLAY_SHARE   0.1      fraction of requests that resend an earlier request (idempotent replay)
- *
- * Every virtual user loops: pick an operation, send it, record latency and
- * status. Afterwards the script checks the financial invariant through the
- * reconciliation endpoint for every wallet it touched.
- */
 import { hostname } from "node:os";
 import { Client } from "pg";
 import { randomAmount } from "./load-amounts";
@@ -68,7 +49,6 @@ function percentile(sorted: number[], p: number): number {
   return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)]!;
 }
 
-/** Scrapes /metrics repeatedly (the load balancer rotates replicas) and keeps the latest value per instance. */
 async function clusterCounter(name: string, labelFilter: string): Promise<number> {
   const perInstance = new Map<string, number>();
   for (let i = 0; i < 20; i++) {
@@ -158,7 +138,6 @@ async function main() {
   await Promise.all(Array.from({ length: CONCURRENCY }, virtualUser));
   const elapsedS = (performance.now() - t0) / 1000;
 
-  // Let the outbox drain before measuring its lag.
   await Bun.sleep(3_000);
   const db = new Client({ connectionString: DATABASE_URL });
   await db.connect();

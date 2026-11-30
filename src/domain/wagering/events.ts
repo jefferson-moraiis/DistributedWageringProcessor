@@ -31,8 +31,6 @@ function transactionRef(tx: WagerTransaction): TransactionRef {
   };
 }
 
-// ---------------------------------------------------------------------------
-
 export interface WagerTransactionProcessedData extends TransactionRef {
   transactionId: string;
   referenceTransactionId: string | null;
@@ -40,7 +38,6 @@ export interface WagerTransactionProcessedData extends TransactionRef {
   processedAt: string;
 }
 
-/** Any applied transaction, including LOSS (which does not move the balance). */
 export class WagerTransactionProcessed extends IntegrationEvent<WagerTransactionProcessedData> {
   readonly eventType = "WagerTransactionProcessed";
   readonly version = 1;
@@ -63,8 +60,6 @@ export class WagerTransactionProcessed extends IntegrationEvent<WagerTransaction
   }
 }
 
-// ---------------------------------------------------------------------------
-
 export interface WagerTransactionRejectedData extends TransactionRef {
   failureCode: FailureCode;
   observedBalance: MoneyProps | null;
@@ -83,7 +78,6 @@ export interface UnpersistedRejection {
   failureCode: FailureCode;
 }
 
-/** Business rejection. `transactionId` is null when nothing could be persisted (unknown wallet). */
 export class WagerTransactionRejected extends IntegrationEvent<WagerTransactionRejectedData> {
   readonly eventType = "WagerTransactionRejected";
   readonly version = 1;
@@ -113,8 +107,6 @@ export class WagerTransactionRejected extends IntegrationEvent<WagerTransactionR
   }
 }
 
-// ---------------------------------------------------------------------------
-
 export interface WagerTransactionPendingReferenceData extends TransactionRef {
   transactionId: string;
   referenceExternalTransactionId: string;
@@ -122,7 +114,6 @@ export interface WagerTransactionPendingReferenceData extends TransactionRef {
   nextAttemptAt: string;
 }
 
-/** The referenced transaction has not arrived yet; the worker will retry. */
 export class WagerTransactionPendingReference extends IntegrationEvent<WagerTransactionPendingReferenceData> {
   readonly eventType = "WagerTransactionPendingReference";
   readonly version = 1;
@@ -145,15 +136,12 @@ export class WagerTransactionPendingReference extends IntegrationEvent<WagerTran
   }
 }
 
-// ---------------------------------------------------------------------------
-
 export interface WagerTransactionFailedData extends TransactionRef {
   transactionId: string;
   failureCode: FailureCode;
   failedAt: string;
 }
 
-/** Permanent infrastructure failure, recorded for audit. */
 export class WagerTransactionFailed extends IntegrationEvent<WagerTransactionFailedData> {
   readonly eventType = "WagerTransactionFailed";
   readonly version = 1;
@@ -175,8 +163,6 @@ export class WagerTransactionFailed extends IntegrationEvent<WagerTransactionFai
   }
 }
 
-// ---------------------------------------------------------------------------
-
 export interface WalletBalanceChangedData {
   walletId: string;
   transactionId: string;
@@ -187,7 +173,6 @@ export interface WalletBalanceChangedData {
   walletVersion: number;
 }
 
-/** Emitted only when the balance actually changes (one per ledger entry). */
 export class WalletBalanceChanged extends IntegrationEvent<WalletBalanceChangedData> {
   readonly eventType = "WalletBalanceChanged";
   readonly version = 1;

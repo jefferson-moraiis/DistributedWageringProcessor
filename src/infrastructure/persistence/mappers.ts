@@ -20,8 +20,6 @@ import {
   WalletRecord,
 } from "./entities";
 
-// Money crosses the persistence boundary only as decimal strings.
-
 export const walletToRecord = (w: Wallet): WalletRecord => ({
   id: w.id,
   playerId: w.playerId,

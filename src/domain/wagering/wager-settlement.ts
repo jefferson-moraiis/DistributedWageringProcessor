@@ -6,15 +6,10 @@ import { ReferenceRetryDecision } from "./reference-retry-policy";
 import { WagerTransaction, WagerTransactionKind, WagerTransactionStatus } from "./wager-transaction";
 
 export interface SettlementInput {
-  /** PENDING (first evaluation) or PENDING_REFERENCE (re-evaluation). */
   transaction: WagerTransaction;
-  /** The wallet named by the transaction, already locked by the caller. */
   wallet: Wallet;
-  /** Resolved by (providerId, referenceExternalTransactionId); undefined when absent or not provided. */
   reference: WagerTransaction | undefined;
-  /** True when a PROCESSED REFUND/ROLLBACK already points at `reference`. */
   referenceAlreadyReversed: boolean;
-  /** Decides what happens if the reference is still missing. */
   retry: ReferenceRetryDecision;
   ledgerEntryId: string;
   at: Date;
@@ -27,13 +22,6 @@ export type SettlementOutcome =
 
 type Verdict = { type: "ok" } | { type: "reject"; code: FailureCode } | { type: "wait" };
 
-/**
- * Applies the wagering rules (README §7) to one transaction against one
- * locked wallet. Pure domain logic: no I/O, deterministic for a given input.
- *
- * Mutates `wallet` and `transaction` (status transition) and returns what
- * happened so the caller can persist it and emit the matching events.
- */
 export function settleWagerTransaction(input: SettlementInput): SettlementOutcome {
   const { transaction: tx, wallet, at } = input;
 
@@ -64,7 +52,6 @@ export function settleWagerTransaction(input: SettlementInput): SettlementOutcom
     return { type: "pending_reference" };
   }
 
-  // verdict ok: apply the balance effect.
   if (!tx.affectsBalance()) {
     tx.markProcessed(input.reference?.id, at, wallet.balance);
     return { type: "processed", ledgerEntry: null };
@@ -77,9 +64,6 @@ export function settleWagerTransaction(input: SettlementInput): SettlementOutcom
     tx.reject(code, at, wallet.balance);
     return { type: "rejected", code };
   }
-  // A valid credit can still overflow the balance column: decide it here, so
-  // it is a stable, auditable rejection instead of an error that leaves the
-  // transaction PENDING and is retried forever (SOL-05).
   if (direction === LedgerDirection.Credit && !wallet.canCredit(tx.money)) {
     tx.reject(FailureCode.BalanceLimitExceeded, at, wallet.balance);
     return { type: "rejected", code: FailureCode.BalanceLimitExceeded };
@@ -108,8 +92,6 @@ function evaluate(input: SettlementInput): Verdict {
     return { type: "ok" };
   }
 
-  // A reference that does not exist yet, or exists but is itself still
-  // undecided, means "wait": the outcome cannot be known yet.
   if (
     !reference ||
     reference.status === WagerTransactionStatus.Pending ||
@@ -133,7 +115,6 @@ function evaluate(input: SettlementInput): Verdict {
   if (reference.status !== WagerTransactionStatus.Processed) {
     return { type: "reject", code: FailureCode.ReferenceNotProcessed };
   }
-  // A reversed BET can neither be reversed again nor settled by a WIN/LOSS.
   if (input.referenceAlreadyReversed) {
     return { type: "reject", code: FailureCode.ReferenceAlreadyReversed };
   }

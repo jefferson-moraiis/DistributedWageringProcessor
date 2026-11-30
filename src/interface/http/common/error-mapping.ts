@@ -16,29 +16,12 @@ import {
 } from "../../../application/errors";
 import { DomainError } from "../../../domain/shared/domain-error";
 
-/*
- * HTTP status contract (same meaning on every endpoint):
- *
- *   200  read ok / idempotent replay of a PROCESSED transaction / reconciliation
- *   201  created (wallet, newly PROCESSED transaction)
- *   202  accepted, processing pending (PENDING_REFERENCE)
- *   400  invalid payload (schema, money, missing Idempotency-Key, cursor)   -> fix, do not resend as-is
- *   401  missing or invalid access token (WWW-Authenticate)
- *   403  token without the permission, or acting for another provider
- *   404  resource not found
- *   409  conflict (idempotency key or external id reused with another payload, duplicate wallet)
- *   422  business rejection (status REJECTED + failureCode)                  -> replay returns the same
- *   500  permanent failure (status FAILED) or unexpected error
- *   503  transient infrastructure failure (Retry-After)                      -> safe to resend the same request
- */
-
 export interface ErrorBody {
   error: { code: string; message: string; retryable: boolean; details?: unknown };
   requestId?: string | undefined;
   correlationId?: string | undefined;
 }
 
-/** Error -> HTTP status + body. One table for every endpoint, so the same error always means the same status. */
 const REALM = 'Bearer realm="wagering-api"';
 
 export interface MappedError {

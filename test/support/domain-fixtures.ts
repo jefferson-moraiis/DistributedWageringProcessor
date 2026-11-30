@@ -57,7 +57,6 @@ export function newTx(kind: WagerTransactionKind, o: TxOverrides = {}): WagerTra
   });
 }
 
-/** A persisted transaction in an arbitrary status (as the repository would return it). */
 export function storedTx(
   kind: WagerTransactionKind,
   status: WagerTransactionStatus,

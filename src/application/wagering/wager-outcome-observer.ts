@@ -5,16 +5,10 @@ import { ExecutionContext, WagerCommand, WagerResult } from "./wager-command";
 
 export interface ObservedAttempt {
   result: WagerResult;
-  /** True when this attempt decided the transaction (false: replay / duplicate). */
   decided: boolean;
   duplicateMessage: boolean;
 }
 
-/**
- * Metrics and logs of a submission, kept out of the use case so the business
- * flow reads on its own (single responsibility). The requestId and the other
- * ids come from the log context set at the entry point.
- */
 export class WagerOutcomeObserver {
   constructor(
     private readonly metrics: Metrics,

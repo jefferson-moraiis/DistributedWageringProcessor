@@ -9,7 +9,6 @@ export interface Instance {
   url: string;
   proc: Subprocess;
   logFile: string;
-  /** Resolves with the exit code. */
   exited: Promise<number>;
   stop(signal?: "SIGTERM" | "SIGKILL"): Promise<number>;
   metric(name: string, labels?: Record<string, string>): Promise<number>;
@@ -28,14 +27,12 @@ export async function waitFor(check: () => Promise<boolean>, timeoutMs: number, 
     try {
       if (await check()) return;
     } catch {
-      // not yet
     }
     await Bun.sleep(100);
   }
   throw new Error(`timed out waiting for ${what}`);
 }
 
-/** Environment shared by every spawned instance in tests: fast polling, short timeouts. */
 export const FAST_ENV: Record<string, string> = {
   NODE_ENV: "test",
   LOG_LEVEL: "info",
@@ -54,10 +51,6 @@ export const FAST_ENV: Record<string, string> = {
   REFERENCE_RETRY_MAX_MS: "1000",
 };
 
-/**
- * Spawns `bun src/main.ts` as a separate OS process — a real instance with
- * its own connection pool, consumer and workers — and waits for /health/ready.
- */
 export async function startInstance(name: string, env: Record<string, string> = {}): Promise<Instance> {
   mkdirSync(LOG_DIR, { recursive: true });
   const port = await freePort();

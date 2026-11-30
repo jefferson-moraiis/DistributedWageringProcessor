@@ -11,17 +11,6 @@ export interface OutboxPublisherOptions {
   backoff: OutboxBackoff;
 }
 
-/**
- * Transactional-outbox relay. Safe with any number of concurrent publishers:
- *
- *   claim (short tx, SKIP LOCKED + lease)  ->  publish (no tx open)  ->  mark published
- *
- * Failure modes:
- * - crash after claim / during publish: lease expires, another publisher
- *   re-claims and publishes (possibly a duplicate — consumers dedup by eventId);
- * - publish ok but mark fails: same as above;
- * - broker down: message rescheduled with exponential backoff, never dropped.
- */
 export class OutboxPublisherWorker implements BackgroundService {
   readonly name = "outbox-publisher";
   private readonly loop: PollingLoop;
@@ -45,7 +34,6 @@ export class OutboxPublisherWorker implements BackgroundService {
     return this.loop.stop();
   }
 
-  /** One claim/publish/mark cycle. Public so tests can drive it deterministically. */
   async publishBatch(): Promise<{ busy: boolean; published: number }> {
     const claimed = await this.store.claimDue(this.options.instanceId, this.options.batchSize, this.options.leaseMs);
     if (claimed.length) {

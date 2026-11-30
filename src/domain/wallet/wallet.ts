@@ -22,16 +22,11 @@ export interface OpenWalletProps {
   playerId: string;
   initialBalance: Money;
   at: Date;
-  /**
-   * Required when the initial balance is positive: the internal OPENING
-   * transaction and the ledger entry that back the initial credit.
-   */
   opening?: { transactionId: string; ledgerEntryId: string };
 }
 
 export interface WalletOpening {
   wallet: Wallet;
-  /** Present only when the initial balance is positive. */
   openingEntry: WalletLedgerEntry | null;
 }
 
@@ -42,16 +37,6 @@ export interface BalanceMovement {
   at: Date;
 }
 
-/**
- * Aggregate root for a player's balance in one currency.
- *
- * Invariants kept here (and repeated as database constraints):
- * - balance is never negative;
- * - every balance change produces exactly one ledger entry, and the entry is
- *   built from the same before/after values the wallet moved through;
- * - version starts at 1 and increments only when the balance changes;
- * - only money in the wallet's currency can move it.
- */
 export class Wallet {
   private constructor(
     public readonly id: string,
@@ -97,7 +82,6 @@ export class Wallet {
     return { wallet, openingEntry };
   }
 
-  /** Reconstruction from persistence — does not revalidate transitions. */
   static rehydrate(state: WalletState): Wallet {
     return new Wallet(
       state.id,
@@ -127,7 +111,6 @@ export class Wallet {
     return !this._balance.isLessThan(money);
   }
 
-  /** False when the credit would take the balance past the largest persistable amount. */
   canCredit(money: Money): boolean {
     this.assertSameCurrency(money);
     return this._balance.canAdd(money);
@@ -165,7 +148,6 @@ export class Wallet {
   private apply(direction: LedgerDirection, movement: BalanceMovement): WalletLedgerEntry {
     const before = this._balance;
     const after = direction === LedgerDirection.Credit ? before.add(movement.money) : before.subtract(movement.money);
-    // Build (and validate) the entry before mutating: if it throws, the wallet is untouched.
     const entry = WalletLedgerEntry.create({
       id: movement.ledgerEntryId,
       walletId: this.id,

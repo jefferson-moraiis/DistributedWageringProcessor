@@ -7,11 +7,6 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 
 const storage = new AsyncLocalStorage<Fields>();
 
-/**
- * Per request / per message context (correlationId, messageId, walletId...)
- * carried through async calls, so every log line of a unit of work can be
- * joined without threading ids through every function.
- */
 export const LogContext = {
   run<T>(fields: Fields, fn: () => T): T {
     return storage.run({ ...(storage.getStore() ?? {}), ...fields }, fn);
@@ -27,10 +22,6 @@ export const LogContext = {
 
 const LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 
-/**
- * Never log money or payloads: these keys are dropped wherever they appear.
- * Logs carry identifiers, kinds, statuses and failure codes only.
- */
 const REDACTED_KEYS = new Set([
   "money",
   "amount",
@@ -62,7 +53,6 @@ const REDACTED_KEYS = new Set([
 
 const MAX_DEPTH = 4;
 
-/** Drops redacted keys at every depth (A4-F03); deeper structures are cut, not dumped. */
 function clean(value: unknown, depth: number): unknown {
   if (value instanceof Error) return { name: value.name, message: value.message };
   if (value instanceof Date) return value.toISOString();
@@ -101,7 +91,6 @@ export class JsonLogger implements Logger, LoggerService {
     this.emit("error", String(message), this.nestFields(fields, rest));
   }
 
-  // ---- Nest LoggerService --------------------------------------------------
   log(message: unknown, ...optional: unknown[]): void {
     this.emit("info", String(message), this.nestFields(undefined, optional));
   }

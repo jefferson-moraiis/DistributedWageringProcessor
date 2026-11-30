@@ -1,19 +1,8 @@
 name: wagering
 
-# Local stack: PostgreSQL, an SQS emulator, migrations, 3 app instances behind nginx.
-#
-#   docker compose up -d --build        # everything (API on http://localhost:3000)
-#   docker compose up -d postgres sqs   # only dependencies, for `bun run dev` / tests
-#
-# SQS emulator: MiniStack by default (free, no account). LocalStack images
-# published after March 2026 require LOCALSTACK_AUTH_TOKEN; the last community
-# tag works without one:
-#   SQS_EMULATOR_IMAGE=localstack/localstack:4.12 docker compose up -d
-
 x-app-env: &app-env
   NODE_ENV: production
   LOG_LEVEL: info
-  # Least-privilege runtime role (DB-01); the migrate service owns the schema and creates it.
   DATABASE_URL: postgres://wagering_app:wagering_app@postgres:5432/wagering
   DB_POOL_SIZE: "20"
   AWS_ENDPOINT_URL: http://sqs:4566

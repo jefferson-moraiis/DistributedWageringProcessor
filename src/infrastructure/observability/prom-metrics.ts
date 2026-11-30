@@ -1,7 +1,6 @@
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from "prom-client";
 import { AuthMetrics, AuthRejection, KeySetRefresh, Metrics, Source } from "../../application/ports";
 
-/** Prometheus implementation of the Metrics port, exposed at GET /metrics. */
 export class PromMetrics implements Metrics, AuthMetrics {
   readonly registry = new Registry();
 

@@ -66,7 +66,6 @@ describe("Money — parsing and scale", () => {
 
 describe("Money — arithmetic", () => {
   test("is exact where binary floating point is not", () => {
-    // 0.1 + 0.2 !== 0.3 in IEEE-754; it must be exact here.
     expect(brl("0.10").add(brl("0.20")).equals(brl("0.30"))).toBe(true);
     let total = Money.zero("BRL");
     for (let i = 0; i < 1000; i++) total = total.add(brl("0.01"));

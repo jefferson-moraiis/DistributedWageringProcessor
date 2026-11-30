@@ -4,14 +4,6 @@ import { ConcurrencyConflictError, TransientInfrastructureError } from "../../ap
 import { translateDatabaseError } from "./pg-errors";
 import { readScope, transactionScope } from "./typeorm-repositories";
 
-/**
- * One SQL transaction per `run`, READ COMMITTED.
- *
- * READ COMMITTED + explicit `SELECT ... FOR NO KEY UPDATE` on the wallet is the
- * chosen concurrency model: each statement sees the latest committed data, so
- * once the lock is granted the wallet row, the idempotency lookup and the
- * reference lookup all reflect every earlier writer of that wallet.
- */
 export class TypeOrmUnitOfWork implements UnitOfWork {
   constructor(
     private readonly dataSource: DataSource,

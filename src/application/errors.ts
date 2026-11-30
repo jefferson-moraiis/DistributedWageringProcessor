@@ -1,11 +1,5 @@
-/**
- * Application-level errors. Each one maps to exactly one class of response
- * (HTTP status / queue decision), so callers never parse messages to decide
- * whether to retry.
- */
 export abstract class ApplicationError extends Error {
   abstract readonly code: string;
-  /** Can the *same* request succeed if sent again later? */
   abstract readonly retryable: boolean;
 
   constructor(message: string) {
@@ -19,7 +13,6 @@ export interface ValidationIssue {
   message: string;
 }
 
-/** Malformed input: never retry as-is. */
 export class ValidationError extends ApplicationError {
   readonly code: string;
   readonly retryable = false;
@@ -34,7 +27,6 @@ export class ValidationError extends ApplicationError {
   }
 }
 
-/** Same Idempotency-Key, different payload hash. Not a replay. */
 export class IdempotencyConflictError extends ApplicationError {
   readonly code = "IDEMPOTENCY_KEY_CONFLICT";
   readonly retryable = false;
@@ -44,7 +36,6 @@ export class IdempotencyConflictError extends ApplicationError {
   }
 }
 
-/** (providerId, externalTransactionId) already recorded under another Idempotency-Key. */
 export class ExternalTransactionConflictError extends ApplicationError {
   readonly code = "EXTERNAL_TRANSACTION_CONFLICT";
   readonly retryable = false;
@@ -57,7 +48,6 @@ export class ExternalTransactionConflictError extends ApplicationError {
   }
 }
 
-/** A queue message id reused with a different payload. */
 export class InboxPayloadConflictError extends ApplicationError {
   readonly code = "INBOX_MESSAGE_CONFLICT";
   readonly retryable = false;
@@ -94,11 +84,6 @@ export class NotFoundError extends ApplicationError {
   }
 }
 
-/**
- * Infrastructure temporarily unavailable (database down, lock wait timeout,
- * statement timeout, queue unreachable). Retrying the same request later is
- * safe and expected.
- */
 export class TransientInfrastructureError extends ApplicationError {
   readonly retryable = true;
 
@@ -111,11 +96,6 @@ export class TransientInfrastructureError extends ApplicationError {
   }
 }
 
-/**
- * A race lost against a concurrent writer (deadlock, serialization failure,
- * unique violation on an idempotency constraint, optimistic version check).
- * Retried in-process: on retry the use case observes the winner's commit.
- */
 export class ConcurrencyConflictError extends ApplicationError {
   readonly code = "CONCURRENCY_CONFLICT";
   readonly retryable = true;
@@ -129,11 +109,6 @@ export class ConcurrencyConflictError extends ApplicationError {
   }
 }
 
-/**
- * The database refused a write because it would break an invariant enforced
- * in the schema (CHECK, trigger, FK). With correct application code this is
- * unreachable; it signals a bug and is never retried.
- */
 export class IntegrityViolationError extends ApplicationError {
   readonly code = "INTEGRITY_VIOLATION";
   readonly retryable = false;

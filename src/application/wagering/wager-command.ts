@@ -10,7 +10,6 @@ import { sha256OfCanonicalJson } from "../canonical-json";
 import { IdempotencyConflictError } from "../errors";
 import { Source } from "../ports";
 
-/** Validated input shared by the HTTP and SQS entry points. */
 export interface WagerCommand {
   idempotencyKey: string;
   providerId: string;
@@ -26,23 +25,14 @@ export interface WagerCommand {
 
 export interface ExecutionContext {
   source: Source;
-  /**
-   * End-to-end id of the request being served (HTTP X-Request-Id, SQS
-   * messageId, or the original request's id when a worker resumes it). The
-   * primary key of observability: it is in every log line, on the
-   * transaction row and in every event it causes.
-   */
   requestId: string;
-  /** Caller-level chain id (X-Correlation-Id); defaults to the requestId. */
   correlationId: string;
   causationId?: string | undefined;
-  /** Present for queue deliveries: dedup record written in the same SQL transaction. */
   inbox?:
     | {
         consumerName: string;
         messageId: string;
         payloadHash: string;
-        /** Hash under the earlier receipt format, still accepted for receipts already stored. */
         legacyPayloadHash?: string | undefined;
       }
     | undefined;
@@ -51,7 +41,6 @@ export interface ExecutionContext {
 export interface WagerResult {
   transactionId: string | null;
   status: WagerTransactionStatus;
-  /** Balance observed when the transaction reached this status (replays return the original). */
   balance: MoneyProps | null;
   failureCode: FailureCode | null;
   idempotentReplay: boolean;
@@ -59,16 +48,9 @@ export interface WagerResult {
 
 export interface WagerOutcome {
   result: WagerResult;
-  /** The queue message had already been consumed (inbox hit): nothing was done. */
   duplicateMessage: boolean;
 }
 
-/**
- * payloadHash = SHA-256 (hex) of the canonical JSON (keys sorted, no
- * whitespace) of the business fields only. The Idempotency-Key header,
- * messageId, occurredAt and any transport metadata are excluded. The amount
- * is hashed in its normalized form ("25.5" and "25.50" are the same payload).
- */
 export function computeWagerPayloadHash(cmd: WagerCommand): string {
   return sha256OfCanonicalJson({
     providerId: cmd.providerId,
@@ -83,7 +65,6 @@ export function computeWagerPayloadHash(cmd: WagerCommand): string {
   });
 }
 
-/** A new transaction for `cmd`, born PENDING (the domain validates per-kind rules). */
 export function newWagerTransaction(
   cmd: WagerCommand,
   props: { id: string; payloadHash: string; requestId: string; createdAt: Date },
@@ -106,7 +87,6 @@ export function newWagerTransaction(
   });
 }
 
-/** The command a stored transaction was created from (to resume an interrupted one). */
 export function commandOf(tx: WagerTransaction): WagerCommand {
   return {
     idempotencyKey: tx.idempotencyKey,
@@ -122,7 +102,6 @@ export function commandOf(tx: WagerTransaction): WagerCommand {
   };
 }
 
-/** Event metadata for something caused by the request in `ctx`. */
 export function eventContextFor(ctx: ExecutionContext, eventId: string, occurredAt: Date): EventContext {
   return {
     eventId,
@@ -143,10 +122,6 @@ export function toWagerResult(tx: WagerTransaction, idempotentReplay: boolean): 
   };
 }
 
-/**
- * Same key + same payload  => replay of the stored result.
- * Same key + other payload => conflict, never a replay.
- */
 export function replayOrConflict(existing: WagerTransaction, payloadHash: string): WagerResult {
   if (!existing.matchesPayload(payloadHash)) {
     throw new IdempotencyConflictError(existing.idempotencyKey);

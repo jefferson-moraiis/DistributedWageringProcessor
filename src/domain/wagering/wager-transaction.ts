@@ -8,7 +8,6 @@ import {
 import { FailureCode, isBusinessFailure } from "./failure-code";
 
 export enum WagerTransactionKind {
-  /** Internal: opening credit of a wallet. Never accepted from the API or the queue. */
   Opening = "OPENING",
   Bet = "BET",
   Win = "WIN",
@@ -18,24 +17,13 @@ export enum WagerTransactionKind {
 }
 
 export enum WagerTransactionStatus {
-  /**
-   * Accepted, not applied yet. Persisted at intake, in its own commit, before
-   * the transaction is applied: a row that stays PENDING marks a request that
-   * was interrupted (crash, lost connection) and is visible until a retry with
-   * the same key or the stalled-transaction worker finishes it.
-   */
   Pending = "PENDING",
-  /** Waiting for the referenced transaction to arrive. */
   PendingReference = "PENDING_REFERENCE",
-  /** Applied (terminal). */
   Processed = "PROCESSED",
-  /** Business rule violation (terminal). */
   Rejected = "REJECTED",
-  /** Permanent infrastructure error (terminal, auditable). */
   Failed = "FAILED",
 }
 
-/** Kinds a provider may submit. */
 export const EXTERNAL_KINDS = [
   WagerTransactionKind.Bet,
   WagerTransactionKind.Win,
@@ -45,7 +33,6 @@ export const EXTERNAL_KINDS = [
 ] as const;
 export type ExternalWagerKind = (typeof EXTERNAL_KINDS)[number];
 
-/** providerId reserved for transactions the platform creates itself. */
 export const INTERNAL_PROVIDER_ID = "internal";
 
 const TERMINAL: ReadonlySet<WagerTransactionStatus> = new Set([
@@ -54,13 +41,6 @@ const TERMINAL: ReadonlySet<WagerTransactionStatus> = new Set([
   WagerTransactionStatus.Failed,
 ]);
 
-/**
- * Valid transitions. Anything not listed (in particular, anything leaving a
- * terminal state) raises InvalidTransactionStateError.
- *
- *   PENDING           -> PROCESSED | REJECTED | FAILED | PENDING_REFERENCE
- *   PENDING_REFERENCE -> PROCESSED | REJECTED | FAILED | PENDING_REFERENCE (retry rescheduled)
- */
 const TRANSITIONS: Readonly<Record<WagerTransactionStatus, readonly WagerTransactionStatus[]>> = {
   [WagerTransactionStatus.Pending]: [
     WagerTransactionStatus.Processed,
@@ -93,7 +73,6 @@ export interface CreateWagerTransactionProps {
   money: Money;
   referenceExternalTransactionId?: string | undefined;
   createdAt: Date;
-  /** End-to-end id of the request that brought this transaction in (observability). */
   requestId?: string | undefined;
 }
 
@@ -102,7 +81,6 @@ export interface WagerTransactionState extends CreateWagerTransactionProps {
   referenceTransactionId?: string | undefined;
   failureCode?: FailureCode | undefined;
   processedAt?: Date | undefined;
-  /** Balance observed when the transaction reached its current status (returned on replay). */
   observedBalance?: Money | undefined;
   referenceAttempts: number;
   nextReferenceAttemptAt?: Date | undefined;
@@ -122,7 +100,6 @@ export class WagerTransaction {
     public readonly gameId: string,
     public readonly kind: WagerTransactionKind,
     public readonly money: Money,
-    /** id at the provider — not the internal id */
     public readonly referenceExternalTransactionId: string | undefined,
     public readonly createdAt: Date,
     private _status: WagerTransactionStatus,
@@ -133,11 +110,9 @@ export class WagerTransaction {
     private _referenceAttempts: number,
     private _nextReferenceAttemptAt: Date | undefined,
     private _updatedAt: Date,
-    /** End-to-end id of the request that brought this transaction in. */
     public readonly requestId: string | undefined,
   ) {}
 
-  /** Born PENDING. Validates the reference requirement per kind. */
   static create(props: CreateWagerTransactionProps): WagerTransaction {
     if (props.kind === WagerTransactionKind.Opening) {
       throw new InvalidWagerTransactionError("OPENING is internal and cannot be submitted");
@@ -179,7 +154,6 @@ export class WagerTransaction {
     });
   }
 
-  /** Internal OPENING credit, created already PROCESSED together with the wallet. */
   static opening(props: {
     id: string;
     walletId: string;
@@ -244,8 +218,6 @@ export class WagerTransaction {
     return this._updatedAt;
   }
 
-  // ---- transitions -------------------------------------------------------
-
   markProcessed(referenceTransactionId: string | undefined, at: Date, observedBalance: Money): void {
     this.transitionTo(WagerTransactionStatus.Processed);
     this._referenceTransactionId = referenceTransactionId;
@@ -255,7 +227,6 @@ export class WagerTransaction {
     this._updatedAt = at;
   }
 
-  /** PENDING -> PENDING_REFERENCE (first time the reference is missing). */
   markPendingReference(observedBalance: Money, nextAttemptAt: Date, at: Date): void {
     if (this._status !== WagerTransactionStatus.Pending) {
       throw new InvalidTransactionStateError(`cannot park transaction ${this.id} from ${this._status}`);
@@ -269,7 +240,6 @@ export class WagerTransaction {
     this._updatedAt = at;
   }
 
-  /** PENDING_REFERENCE -> PENDING_REFERENCE: one more failed resolution attempt. */
   scheduleReferenceRetry(nextAttemptAt: Date, at: Date): void {
     if (this._status !== WagerTransactionStatus.PendingReference) {
       throw new InvalidTransactionStateError(`cannot reschedule transaction ${this.id} from ${this._status}`);
@@ -300,13 +270,10 @@ export class WagerTransaction {
     this._updatedAt = at;
   }
 
-  // ---- domain queries ----------------------------------------------------
-
   isTerminal(): boolean {
     return TERMINAL.has(this._status);
   }
 
-  /** Registered at intake but not applied yet (in flight, or interrupted). */
   awaitsProcessing(): boolean {
     return this._status === WagerTransactionStatus.Pending;
   }
@@ -331,7 +298,6 @@ export class WagerTransaction {
     return this.payloadHash === payloadHash;
   }
 
-  /** Kinds this transaction may point to through its reference. */
   allowedReferenceKinds(): readonly WagerTransactionKind[] {
     switch (this.kind) {
       case WagerTransactionKind.Refund:

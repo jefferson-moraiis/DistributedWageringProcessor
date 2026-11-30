@@ -11,7 +11,6 @@ import {
 import { WagerTransactionKind, WagerTransactionStatus } from "../../src/domain/wagering/wager-transaction";
 import { AT, brl } from "../support/domain-fixtures";
 
-/** The replay/conflict decision on its own (R42), without a database. */
 const command = (overrides: Partial<WagerCommand> = {}): WagerCommand => ({
   idempotencyKey: "provider-a:ext-1",
   providerId: "provider-a",

@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from "typeorm";
 
-/** Persistent inbox (consumer dedup) and transactional outbox. */
 export class CreateMessaging1764374460000 implements MigrationInterface {
   name = "CreateMessaging1764374460000";
 
@@ -34,8 +33,6 @@ export class CreateMessaging1764374460000 implements MigrationInterface {
         CONSTRAINT outbox_seq_uq UNIQUE (seq)
       )
     `);
-    // Publisher claim query: unpublished rows in creation order (ORDER BY seq).
-    // Partial, so it only ever holds the backlog, never the published history.
     await q.query(`
       CREATE INDEX outbox_unpublished_ix
         ON outbox_messages (seq)

@@ -1,7 +1,6 @@
 export interface IntegrationEventProps<T> {
   eventId: string;
   aggregateId: string;
-  /** End-to-end id of the request that caused the event. */
   requestId?: string | undefined;
   correlationId: string;
   causationId?: string | undefined;
@@ -9,7 +8,6 @@ export interface IntegrationEventProps<T> {
   data: T;
 }
 
-/** Per-event metadata supplied by the application layer. */
 export interface EventContext {
   eventId: string;
   requestId?: string | undefined;
@@ -30,12 +28,6 @@ export interface IntegrationEventEnvelope<T> {
   data: T;
 }
 
-/**
- * Envelope for events leaving the service. `eventType` and `version` live on
- * the concrete subclass, never as loose strings at the call site. `data`
- * carries only JSON-stable values (decimal strings, ISO dates, null instead of
- * undefined) so the payload is versionable.
- */
 export abstract class IntegrationEvent<T> {
   abstract readonly eventType: string;
   abstract readonly version: number;
@@ -58,7 +50,6 @@ export abstract class IntegrationEvent<T> {
     this.data = Object.freeze({ ...props.data });
   }
 
-  /** Serialized envelope stored in the outbox payload. */
   toJSON(): IntegrationEventEnvelope<T> {
     const envelope: IntegrationEventEnvelope<T> = {
       eventId: this.eventId,

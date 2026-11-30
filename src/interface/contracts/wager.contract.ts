@@ -10,7 +10,6 @@ import {
 } from "../../domain/wagering/wager-transaction";
 import { moneyContract, parse, parseMoney, token } from "./validation";
 
-/** Identifier limits, shared by the POST body and the lookup by provider id. */
 export const providerIdContract = token(64);
 export const externalTransactionIdContract = token(128);
 
@@ -32,7 +31,6 @@ export const wagerMessageContract = z.object({
   messageId: token(256),
   type: z.literal("WagerTransactionRequested"),
   occurredAt: z.iso.datetime(),
-  /** Optional: the producer's own request id, kept end to end. Defaults to messageId. */
   requestId: token(128).optional(),
   correlationId: token(128).optional(),
   data: z.strictObject({ ...wagerFields, idempotencyKey: token(255) }),
@@ -41,12 +39,6 @@ export type WagerMessage = z.infer<typeof wagerMessageContract>;
 
 export const idempotencyKeyContract = token(255);
 
-/**
- * Turns a raw wager body (HTTP) or message `data` (SQS) into a WagerCommand.
- * After the structural checks, the domain factory is dry-run so per-kind rules
- * (reference required, positive amount, reserved provider, OPENING) produce a
- * 400 / DLQ decision up front — and the rules live only in the domain.
- */
 export function parseWagerCommand(input: unknown, idempotencyKey: string | undefined): WagerCommand {
   if (idempotencyKey === undefined || idempotencyKey === "") {
     throw new ValidationError("Idempotency-Key is required", [{ path: "Idempotency-Key", message: "required" }], "MISSING_IDEMPOTENCY_KEY");

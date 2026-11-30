@@ -1,6 +1,5 @@
 import { TransactionClaim } from "../../../application/ports";
 
-/** Row shape returned by the claim statements (RETURNING id, wallet_id, request_id). */
 export interface ClaimRow {
   id: string;
   wallet_id: string;

@@ -5,10 +5,6 @@ import { createDataSource } from "../../src/infrastructure/persistence/data-sour
 import { ensureDatabase } from "../support/db";
 import { TEST_ENV } from "../support/env";
 
-/**
- * Migrations run against their own database so up/down/up can be exercised
- * without disturbing the schema the other suites use.
- */
 const url = (() => {
   const u = new URL(TEST_ENV.databaseUrl);
   u.pathname = "/wagering_migrations_test";

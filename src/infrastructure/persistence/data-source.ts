@@ -17,7 +17,6 @@ export const MIGRATIONS = [
 export interface DatabaseOptions {
   url: string;
   poolSize: number;
-  /** Max time a statement waits for a row lock before failing with 55P03. */
   lockTimeoutMs: number;
   statementTimeoutMs: number;
   applicationName: string;
@@ -36,7 +35,6 @@ export function createDataSource(options: DatabaseOptions): DataSource {
     extra: {
       max: options.poolSize,
       application_name: options.applicationName,
-      // Server-side guards on every pooled connection.
       options: `-c lock_timeout=${options.lockTimeoutMs} -c statement_timeout=${options.statementTimeoutMs}`,
       connectionTimeoutMillis: 5_000,
     },

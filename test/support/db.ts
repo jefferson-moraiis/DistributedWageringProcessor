@@ -29,11 +29,6 @@ export function testDataSource(overrides: Partial<Parameters<typeof createDataSo
   });
 }
 
-/**
- * Fresh schema built by the real migrations, once per test process. Test
- * files never clean data afterwards: every test uses its own wallets and ids,
- * which is also what lets the global invariant run over the whole database.
- */
 export async function resetDatabaseOnce(): Promise<void> {
   if (migrated) return;
   await ensureDatabase();
@@ -55,13 +50,6 @@ export async function startDataSource(overrides: Partial<Parameters<typeof creat
   return ds;
 }
 
-/**
- * The invariant every test ends with:
- *   wallet.balance == balance rebuilt from the ledger, for every wallet,
- * plus: the last entry's balance_after equals the balance, every entry chains
- * to the previous one (versions 1..n, balance_before = previous balance_after),
- * and every PROCESSED balance-affecting transaction has exactly one entry.
- */
 export async function assertGlobalLedgerInvariant(ds: DataSource): Promise<void> {
   const mismatched = await ds.query(`
     SELECT w.id, w.balance::text AS stored, COALESCE(l.total, 0)::text AS rebuilt
@@ -82,8 +70,6 @@ export async function assertGlobalLedgerInvariant(ds: DataSource): Promise<void>
      WHERE last.balance_after <> w.balance OR last.wallet_version <> w.version`);
   expect(lastEntryMismatch).toEqual([]);
 
-  // Every entry continues the previous one: versions 1, 2, 3... with no gap,
-  // and balance_before equal to the previous balance_after (TST-01).
   const brokenChain = await ds.query(`
     SELECT wallet_id, wallet_version FROM (
       SELECT wallet_id, wallet_version, balance_before,

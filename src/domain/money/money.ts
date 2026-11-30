@@ -1,6 +1,5 @@
 import { CurrencyMismatchError, InvalidMoneyError } from "../shared/domain-error";
 
-/** Wire / persistence representation. `amount` is always a decimal string. */
 export interface MoneyProps {
   amount: string;
   currency: string;
@@ -9,41 +8,18 @@ export interface MoneyProps {
 const SCALE = 2;
 const FACTOR = 10n ** BigInt(SCALE);
 
-/** Contract input: unsigned, no leading zeros, at most two decimals. */
 const UNSIGNED_AMOUNT = /^(0|[1-9]\d*)(\.\d{1,2})?$/;
-/** Persistence / internal input: same grammar, optionally signed. */
 const SIGNED_AMOUNT = /^-?(0|[1-9]\d*)(\.\d{1,2})?$/;
 const CURRENCY = /^[A-Z]{3}$/;
 
-/**
- * Largest absolute value representable by the `numeric(20,2)` columns used in
- * persistence (18 integer digits + 2 decimals). Anything above is rejected at
- * the boundary instead of overflowing in the database.
- */
 const MAX_MINOR_UNITS = 10n ** 20n - 1n;
 
-/**
- * Immutable monetary value.
- *
- * Internally the amount is kept as an integer number of minor units
- * (`bigint`, scale 2). There is no floating point anywhere: parsing is done
- * on the decimal string, arithmetic is integer arithmetic and serialization
- * formats the integer back with exactly two decimals. Nothing is ever rounded:
- * input with more precision than the scale is rejected.
- *
- * Every currency uses scale 2 (documented simplification).
- */
 export class Money {
   private constructor(
     private readonly minorUnits: bigint,
     public readonly currency: string,
   ) {}
 
-  /**
-   * Parses a contract value. Rejects negative values, empty strings, NaN,
-   * Infinity, scientific notation, signs, whitespace, leading zeros and more
-   * than two decimals.
-   */
   static from(props: MoneyProps): Money {
     if (props === null || typeof props !== "object") {
       throw new InvalidMoneyError("money must be an object with amount and currency");
@@ -60,11 +36,6 @@ export class Money {
     return new Money(Money.toMinorUnits(props.amount), currency);
   }
 
-  /**
-   * Rehydrates a value that is already trusted (database `numeric`, internal
-   * computations). Accepts a sign because differences can be negative; still
-   * refuses anything that is not an exact decimal with at most two places.
-   */
   static fromPersistence(amount: string, currency: string): Money {
     const parsedCurrency = Money.parseCurrency(currency);
     if (typeof amount !== "string" || !SIGNED_AMOUNT.test(amount)) {
@@ -82,7 +53,6 @@ export class Money {
     return Money.checked(this.minorUnits + other.minorUnits, this.currency);
   }
 
-  /** False when `this + other` would leave the representable range (it never throws). */
   canAdd(other: Money): boolean {
     this.assertSameCurrency(other);
     const sum = this.minorUnits + other.minorUnits;
@@ -120,12 +90,10 @@ export class Money {
     return this.minorUnits > other.minorUnits;
   }
 
-  /** Value equality. Different currencies are simply "not equal". */
   equals(other: Money): boolean {
     return this.currency === other.currency && this.minorUnits === other.minorUnits;
   }
 
-  /** Decimal string with exactly two places, e.g. "25.00" or "-0.50". */
   get amount(): string {
     const negative = this.minorUnits < 0n;
     const abs = negative ? -this.minorUnits : this.minorUnits;

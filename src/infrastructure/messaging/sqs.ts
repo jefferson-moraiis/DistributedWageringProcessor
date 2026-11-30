@@ -42,16 +42,6 @@ async function ensureQueue(sqs: SQSClient, name: string, attributes: Record<stri
   return res.QueueUrl;
 }
 
-/**
- * Resolves (and, when allowed, creates) the three FIFO queues:
- *   wager-transactions.fifo      input, MessageGroupId = walletId
- *   wager-transactions-dlq.fifo  dead letters (redrive target)
- *   wagering-events.fifo         integration events published from the outbox
- *
- * The broker's redrive policy (maxReceiveCount) sits a few deliveries above
- * the consumer's own limit, as a backstop for messages that crash the process
- * before the consumer can decide anything.
- */
 export async function resolveQueues(sqs: SQSClient, config: AppConfig): Promise<QueueUrls> {
   if (!config.SQS_AUTO_CREATE_QUEUES) {
     const [wager, dlq, events] = await Promise.all([

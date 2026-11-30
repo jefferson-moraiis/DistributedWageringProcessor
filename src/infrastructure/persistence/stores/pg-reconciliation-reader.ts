@@ -3,7 +3,6 @@ import { ReconciliationReader, ReconciliationRow } from "../../../application/po
 import { sql } from "../typeorm-repositories";
 import { guarded } from "./guarded";
 
-/** Single statement, single snapshot (READ COMMITTED): no lock needed for a consistent view. */
 export class PgReconciliationReader implements ReconciliationReader {
   constructor(private readonly dataSource: DataSource) {}
 

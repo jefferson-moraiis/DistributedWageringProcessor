@@ -3,7 +3,6 @@ import { HealthIndicator, Logger } from "../ports";
 export interface DependencyStatus {
   status: "up" | "down";
   latencyMs?: number;
-  /** Stable code only; the driver's message goes to the log, never to the public answer (A4-F05). */
   error?: "unavailable" | "timeout";
 }
 
@@ -12,10 +11,6 @@ export interface ReadinessReport {
   checks: Record<string, DependencyStatus>;
 }
 
-/**
- * Readiness = every indicator answers within the timeout. Indicators are
- * injected, so adding a dependency check never changes this class (OCP).
- */
 export class ReadinessCheck {
   constructor(
     private readonly indicators: readonly HealthIndicator[],

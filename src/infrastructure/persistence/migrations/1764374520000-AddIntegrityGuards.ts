@@ -1,29 +1,9 @@
 import { MigrationInterface, QueryRunner } from "typeorm";
 
-/**
- * Guarantees that cannot be expressed as plain CHECK/UNIQUE constraints:
- *
- * 1. the ledger is append-only (no UPDATE / DELETE / TRUNCATE);
- * 2. wager transactions are never deleted and never leave a terminal state;
- *    their identity and payload columns are immutable;
- * 3. wallets are never deleted; identity columns are immutable; `version`
- *    moves by exactly +1 when (and only when) the balance changes;
- * 4. balance <-> ledger correspondence, checked at COMMIT (deferred):
- *    - every balance change has the ledger entry for that version, going
- *      from the old balance to the new one;
- *    - every ledger entry matches the wallet state it produced and a
- *      PROCESSED, balance-affecting transaction with the same amount;
- *    - every PROCESSED balance-affecting transaction has its entry.
- *
- * Violations raise SQLSTATE 23001 (restrict_violation) for immutability and
- * 23514 (check_violation) for consistency, so they surface as constraint
- * errors, never silently.
- */
 export class AddIntegrityGuards1764374520000 implements MigrationInterface {
   name = "AddIntegrityGuards1764374520000";
 
   async up(q: QueryRunner): Promise<void> {
-    // ---- generic: refuse the operation --------------------------------------
     await q.query(`
       CREATE FUNCTION forbid_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -32,7 +12,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
       END $$
     `);
 
-    // ---- 1. ledger is append-only -------------------------------------------
     await q.query(`
       CREATE TRIGGER ledger_entries_append_only
         BEFORE UPDATE OR DELETE ON wallet_ledger_entries
@@ -44,7 +23,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
         FOR EACH STATEMENT EXECUTE FUNCTION forbid_mutation()
     `);
 
-    // ---- 2. wager transactions ----------------------------------------------
     await q.query(`
       CREATE FUNCTION wager_transactions_guard_update() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -85,7 +63,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
         FOR EACH STATEMENT EXECUTE FUNCTION forbid_mutation()
     `);
 
-    // ---- 3. wallets -----------------------------------------------------------
     await q.query(`
       CREATE FUNCTION wallets_guard_update() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -121,7 +98,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
         FOR EACH STATEMENT EXECUTE FUNCTION forbid_mutation()
     `);
 
-    // ---- 4a. balance change => matching ledger entry (checked at commit) -----
     await q.query(`
       CREATE FUNCTION wallets_require_ledger_entry() RETURNS trigger LANGUAGE plpgsql AS $$
       DECLARE
@@ -159,7 +135,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
         FOR EACH ROW EXECUTE FUNCTION wallets_require_ledger_entry()
     `);
 
-    // ---- 4b. ledger entry => matches wallet state and its transaction --------
     await q.query(`
       CREATE FUNCTION ledger_entries_check_consistency() RETURNS trigger LANGUAGE plpgsql AS $$
       DECLARE
@@ -191,7 +166,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
         FOR EACH ROW EXECUTE FUNCTION ledger_entries_check_consistency()
     `);
 
-    // ---- 4c. processed balance-affecting transaction => ledger entry --------
     await q.query(`
       CREATE FUNCTION wager_transactions_require_ledger_entry() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -212,7 +186,6 @@ export class AddIntegrityGuards1764374520000 implements MigrationInterface {
         FOR EACH ROW EXECUTE FUNCTION wager_transactions_require_ledger_entry()
     `);
 
-    // ---- outbox: published events are never edited or "unpublished" ---------
     await q.query(`
       CREATE FUNCTION outbox_messages_guard_update() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN

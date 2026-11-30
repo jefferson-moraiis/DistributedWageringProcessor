@@ -9,12 +9,6 @@ import { Harness, httpCtx, startHarness, wager } from "../support/harness";
 import { Instance, startInstance, waitFor } from "../support/instances";
 import { createIsolatedQueues, deleteQueues, IsolatedQueues, sendWagerMessage, testSqsClient } from "../support/sqs";
 
-/**
- * DB-01: the service runs as a least-privilege role, granted by the same code
- * the compose `migrate` service uses. First the refusals, straight in SQL;
- * then the whole service — HTTP, SQS consumer, outbox relay and both workers —
- * started with only that role's credentials.
- */
 const ROLE = "wagering_runtime_test";
 const PASSWORD = `pw-${newId()}`;
 const roleUrl = (() => {
@@ -90,7 +84,6 @@ describe("the whole service under the runtime role", () => {
     expect((await api.request("GET", "/health/ready")).status).toBe(200);
     const w = await api.createWallet("100.00");
 
-    // HTTP: new, replay, out-of-order reversal resolved by the worker.
     const betId = `bet-${newId()}`;
     const refund = await api.submit({
       externalTransactionId: `refund-${newId()}`,
@@ -105,12 +98,10 @@ describe("the whole service under the runtime role", () => {
     expect((await api.submit(bet)).status).toBe(201);
     expect((await api.submit(bet)).status).toBe(200);
 
-    // Unknown wallet: durable rejection, replayed.
     const ghost = { externalTransactionId: `g-${newId()}`, playerId: newId(), walletId: newId(), kind: "BET", money: { amount: "1.00", currency: "BRL" } };
     expect((await api.submit(ghost)).status).toBe(422);
     expect((await api.submit(ghost)).body).toMatchObject({ idempotentReplay: true });
 
-    // SQS consumer.
     const externalTransactionId = `sqs-${newId()}`;
     await sendWagerMessage(sqs, queues.urls.wager, {
       messageId: `msg-${newId()}`,
@@ -128,15 +119,12 @@ describe("the whole service under the runtime role", () => {
       },
     });
 
-    // Stalled-transaction worker: a PENDING left by an "interrupted" request.
     const stalled = wager(w, "BET", "1.00");
     await h.app.intake.register(stalled, computeWagerPayloadHash(stalled), httpCtx());
 
-    // 100 - 10 (BET) + 10 (REFUND) - 5 (SQS) - 1 (stalled)
     await waitFor(async () => (await api.wallet(w.id)).body.balance.amount === "94.00", 20_000, "all flows applied");
     expect((await api.transactionByExternalId("provider-a", stalled.externalTransactionId)).body).toMatchObject({ status: "PROCESSED" });
 
-    // Outbox relay: everything this wallet caused is published.
     await waitFor(
       async () =>
         (

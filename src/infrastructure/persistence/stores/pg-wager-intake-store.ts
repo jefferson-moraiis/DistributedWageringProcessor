@@ -5,19 +5,6 @@ import { transactionToRecord } from "../mappers";
 import { sql } from "../typeorm-repositories";
 import { guarded } from "./guarded";
 
-/**
- * Intake in ONE autocommit statement (one round trip, one commit):
- *
- *   INSERT ... SELECT ... WHERE EXISTS (wallet) ON CONFLICT DO NOTHING
- *
- * - no conflict target: either unique constraint (idempotency key, provider +
- *   external id) means "already registered" — concurrent duplicates never fail;
- * - the FK check takes FOR KEY SHARE on the wallet, which does not conflict
- *   with the writers' FOR NO KEY UPDATE, so intake never waits for a hot wallet;
- * - wallets are never deleted (trigger), so EXISTS cannot go stale before the FK check.
- *
- * Only when nothing was inserted, a second read tells a missing wallet from a taken key.
- */
 export class PgWagerIntakeStore implements WagerIntakeStore {
   constructor(private readonly dataSource: DataSource) {}
 

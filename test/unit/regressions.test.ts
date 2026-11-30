@@ -8,8 +8,6 @@ import { classifyFailure } from "../../src/interface/sqs/failure-classifier";
 import { parseWagerMessage } from "../../src/interface/sqs/wager-message";
 import { AT, brl, newTx, retry, wallet } from "../support/domain-fixtures";
 
-/** One regression per audit finding fixed in the domain or in a transport adapter. */
-
 const MAX = "999999999999999999.99";
 
 describe("SOL-05: a credit past the persistable balance is a terminal business decision", () => {

@@ -1,9 +1,5 @@
 import { MigrationInterface, QueryRunner } from "typeorm";
 
-/**
- * Wallets, wager transactions and the ledger, with every uniqueness and
- * non-negativity guarantee expressed as a constraint.
- */
 export class CreateFinancialCore1764374400000 implements MigrationInterface {
   name = "CreateFinancialCore1764374400000";
 
@@ -82,19 +78,16 @@ export class CreateFinancialCore1764374400000 implements MigrationInterface {
       )
     `);
 
-    // A transaction can be reversed (REFUND or ROLLBACK) at most once.
     await q.query(`
       CREATE UNIQUE INDEX wt_single_reversal_uq
         ON wager_transactions (reference_transaction_id)
         WHERE kind IN ('REFUND', 'ROLLBACK') AND status = 'PROCESSED'
     `);
-    // Pending-reference worker: due items.
     await q.query(`
       CREATE INDEX wt_pending_reference_due_ix
         ON wager_transactions (next_reference_attempt_at)
         WHERE status = 'PENDING_REFERENCE'
     `);
-    // Waking dependents up when their reference arrives.
     await q.query(`
       CREATE INDEX wt_pending_by_reference_ix
         ON wager_transactions (provider_id, reference_external_transaction_id)

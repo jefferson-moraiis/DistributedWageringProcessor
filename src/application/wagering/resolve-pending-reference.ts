@@ -15,11 +15,6 @@ export interface ResolvePendingReferenceDeps {
   logger: Logger;
 }
 
-/**
- * Re-evaluates one PENDING_REFERENCE transaction. Lock order is the same as
- * the submit path (wallet row first, then the transaction row), so the two
- * can never deadlock each other.
- */
 export interface ResolvePendingReference {
   execute(transactionId: string, requestId: string): Promise<ResolutionResult>;
 }
@@ -27,7 +22,6 @@ export interface ResolvePendingReference {
 export class ResolvePendingReferenceUseCase implements ResolvePendingReference {
   constructor(private readonly deps: ResolvePendingReferenceDeps) {}
 
-  /** `requestId`: the request that originally brought the transaction in, so its trace continues here. */
   async execute(transactionId: string, requestId: string): Promise<ResolutionResult> {
     const attempt = await retryOnConcurrencyConflict(() => this.attempt(transactionId, requestId), {
       operation: "resolve_pending_reference",
@@ -35,7 +29,6 @@ export class ResolvePendingReferenceUseCase implements ResolvePendingReference {
       metrics: this.deps.metrics,
     });
     if (attempt.result === "skipped") return "skipped";
-    // After the commit (SOL-06): a rolled-back attempt never shows up as a decision.
     const tx = attempt.tx!;
     this.deps.metrics.pendingReference(attempt.result);
     this.deps.logger.info("pending reference re-evaluated", {

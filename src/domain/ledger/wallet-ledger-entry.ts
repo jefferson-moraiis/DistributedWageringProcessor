@@ -18,18 +18,12 @@ export interface CreateLedgerEntryProps {
   money: Money;
   balanceBefore: Money;
   balanceAfter: Money;
-  /** Wallet version reached by applying this entry. Unique per wallet. */
   walletVersion: number;
   createdAt: Date;
 }
 
 export type LedgerEntryState = CreateLedgerEntryProps;
 
-/**
- * Immutable ledger line. There are no setters and no transition methods: once
- * built, an entry can only be read. The database enforces the same rule with
- * triggers that refuse UPDATE, DELETE and TRUNCATE.
- */
 export class WalletLedgerEntry {
   private constructor(
     public readonly id: string,
@@ -40,7 +34,6 @@ export class WalletLedgerEntry {
     public readonly balanceBefore: Money,
     public readonly balanceAfter: Money,
     public readonly walletVersion: number,
-    /** Kept as epoch milliseconds: a Date is mutable, so it is copied in and out (SOL-07). */
     private readonly createdAtMs: number,
   ) {
     Object.freeze(this);
@@ -50,7 +43,6 @@ export class WalletLedgerEntry {
     return new Date(this.createdAtMs);
   }
 
-  /** Validates the arithmetic: balanceBefore ± money === balanceAfter. */
   static create(props: CreateLedgerEntryProps): WalletLedgerEntry {
     const entry = WalletLedgerEntry.build(props);
     if (!entry.money.isPositive()) {
@@ -62,7 +54,6 @@ export class WalletLedgerEntry {
     if (!Number.isInteger(entry.walletVersion) || entry.walletVersion < 1) {
       throw new UnbalancedLedgerEntryError("ledger entry wallet version must be a positive integer");
     }
-    // isBalanced() also throws CurrencyMismatchError if currencies differ.
     if (!entry.isBalanced()) {
       throw new UnbalancedLedgerEntryError(
         `unbalanced ledger entry: ${entry.balanceBefore} ${entry.direction} ${entry.money} != ${entry.balanceAfter}`,
@@ -71,7 +62,6 @@ export class WalletLedgerEntry {
     return entry;
   }
 
-  /** Rebuilds a persisted entry without re-running validations. */
   static rehydrate(state: LedgerEntryState): WalletLedgerEntry {
     return WalletLedgerEntry.build(state);
   }
@@ -84,7 +74,6 @@ export class WalletLedgerEntry {
     return expected.equals(this.balanceAfter);
   }
 
-  /** Signed effect on the balance: +money for credits, -money for debits. */
   signedAmount(): Money {
     return this.direction === LedgerDirection.Credit ? this.money : this.money.negate();
   }

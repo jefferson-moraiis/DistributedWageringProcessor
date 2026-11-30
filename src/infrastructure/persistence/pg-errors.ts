@@ -14,7 +14,6 @@ interface PgErrorLike {
   message?: string;
 }
 
-/** Unique constraints whose violation means "a concurrent writer got there first". */
 const RACE_CONSTRAINTS = new Set([
   "wt_idempotency_key_uq",
   "wt_provider_external_uq",
@@ -45,16 +44,6 @@ function isConnectionFailure(error: unknown): boolean {
   );
 }
 
-/**
- * Maps PostgreSQL / driver failures to application errors, by SQLSTATE:
- *   23505 on an idempotency constraint -> ConcurrencyConflictError (retry, becomes a replay)
- *   23505 on wallets_player_currency_uq -> WalletAlreadyExistsError
- *   40001 / 40P01                      -> ConcurrencyConflictError (retry)
- *   55P03 lock_not_available           -> TransientInfrastructureError LOCK_TIMEOUT
- *   57014 query_canceled               -> TransientInfrastructureError STATEMENT_TIMEOUT
- *   08*, 53*, 57P0*, socket errors     -> TransientInfrastructureError DATABASE_UNAVAILABLE
- *   23xxx otherwise (CHECK, FK, trigger) -> IntegrityViolationError (bug; never retried)
- */
 export function translateDatabaseError(error: unknown): unknown {
   if (error instanceof ApplicationError || error instanceof DomainError) return error;
 

@@ -46,7 +46,6 @@ interface SqlResult<T> {
   affected: number;
 }
 
-/** Raw SQL with a structured result (rows + affected) on the manager's connection. */
 export async function sql<T = Record<string, unknown>>(
   m: EntityManager,
   query: string,
@@ -81,19 +80,6 @@ export class TypeOrmWalletRepository implements WalletRepository {
     return record ? recordToWallet(record) : undefined;
   }
 
-  /**
-   * Row lock on the wallet (SELECT ... FOR NO KEY UPDATE). Per-wallet, never global.
-   *
-   * NO KEY UPDATE, not UPDATE: it still serializes every writer of the wallet
-   * (it conflicts with itself), but not with the FOR KEY SHARE lock that a
-   * foreign-key check takes — so registering a transaction at intake (an
-   * INSERT referencing the wallet) never queues behind a hot wallet's writers.
-   * The wallet's key columns never change, which is what makes this enough.
-   *
-   * First tries NOWAIT inside a savepoint purely to *measure* contention (the
-   * `lock_conflicts_total{reason="contended"}` metric); if the row is busy it
-   * rolls back to the savepoint and waits normally, bounded by lock_timeout.
-   */
   async lockById(id: string): Promise<Wallet | undefined> {
     const repo = this.m.getRepository(WalletSchema);
     await this.m.query("SAVEPOINT wallet_lock");
@@ -129,8 +115,6 @@ export class TypeOrmWalletRepository implements WalletRepository {
   }
 
   async update(wallet: Wallet, expectedVersion: number): Promise<void> {
-    // Optimistic check on top of the row lock: defense in depth against any
-    // code path that would write without holding the lock.
     const result = await this.m
       .createQueryBuilder()
       .update(WalletSchema)
@@ -268,7 +252,6 @@ export class TypeOrmOutboxRepository implements OutboxRepository {
   async enqueue(messages: OutboxMessage[]): Promise<void> {
     if (messages.length === 0) return;
     const repo = this.m.getRepository(OutboxMessageSchema);
-    // jsonb payload: TypeORM's deep-partial type does not model Record<string, unknown>.
     await repo.insert(messages.map(outboxToRecord) as unknown as Parameters<typeof repo.insert>[0]);
   }
 }
@@ -307,7 +290,6 @@ export function transactionScope(m: EntityManager, metrics: Metrics): Transactio
   };
 }
 
-/** Only the lookups, bound to the manager: the object itself has no write methods to reach for. */
 export function readScope(m: EntityManager, metrics: Metrics): ReadScope {
   const wallets = new TypeOrmWalletRepository(m, metrics);
   const transactions = new TypeOrmWagerTransactionRepository(m);

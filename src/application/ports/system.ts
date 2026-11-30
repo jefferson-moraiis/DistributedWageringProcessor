@@ -3,7 +3,6 @@ export interface Clock {
 }
 
 export interface IdGenerator {
-  /** Time-ordered UUID (v7). */
   next(): string;
 }
 

@@ -1,10 +1,8 @@
 import type { NextFunction, Request, Response } from "express";
 import { Logger } from "../../../application/ports";
 
-/** Paths that would only add noise (probes, scrapes, docs). */
 const QUIET_PATHS = ["/health", "/metrics", "/docs", "/openapi.json"];
 
-/** One structured line per request, written when the response finishes (ids come from the log context). */
 export function accessLogMiddleware(logger: Logger) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const started = performance.now();

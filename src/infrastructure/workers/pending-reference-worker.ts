@@ -8,12 +8,6 @@ export interface PendingReferenceWorkerOptions {
   pollIntervalMs: number;
 }
 
-/**
- * Scheduled re-evaluation of PENDING_REFERENCE transactions. Each instance
- * leases a disjoint batch, then resolves each item in its own SQL
- * transaction (wallet lock first), under the original requestId. A crash
- * mid-batch just lets the lease expire; any instance picks the item up again.
- */
 export function createPendingReferenceWorker(
   queue: PendingReferenceQueue,
   resolve: ResolvePendingReference,

@@ -19,12 +19,6 @@ export interface OutboxMessageState {
   publishedAt?: Date | undefined;
 }
 
-/**
- * An integration event waiting to be published. Inserted in the same SQL
- * transaction as the state change it describes; a background publisher sends
- * it afterwards (at-least-once). The outbox id is the eventId, so consumers
- * can deduplicate.
- */
 export class OutboxMessage {
   private constructor(
     public readonly id: string,
@@ -91,7 +85,6 @@ export class OutboxMessage {
     this._nextAttemptAt = undefined;
   }
 
-  /** Increments attempts and computes the next nextAttemptAt (exponential backoff, capped). */
   scheduleRetry(now: Date, backoff: OutboxBackoff = DEFAULT_OUTBOX_BACKOFF): void {
     if (!this.isPending()) {
       throw new InvalidTransactionStateError(`outbox message ${this.id} already published`);

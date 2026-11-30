@@ -4,11 +4,6 @@ import { computeWagerPayloadHash } from "../../src/application/wagering/wager-co
 import { TEST_ENV } from "../support/env";
 import { Harness, httpCtx, openWallet, startHarness, uuid, wager, WalletHandle } from "../support/harness";
 
-/**
- * Every guarantee of README §6 enforced by the schema itself: these writes
- * bypass the application entirely (raw SQL on a plain connection) and must be
- * refused by PostgreSQL.
- */
 let h: Harness;
 let pg: Client;
 let wallet: WalletHandle;
@@ -20,7 +15,7 @@ async function expectRefused(statements: string | string[], code: string, constr
   let error: { code?: string; constraint?: string } | undefined;
   try {
     for (const s of list) await pg.query(s);
-    await pg.query("COMMIT"); // deferred constraint triggers fire here
+    await pg.query("COMMIT");
   } catch (e) {
     error = e as { code?: string; constraint?: string };
   } finally {
@@ -130,7 +125,6 @@ describe("wager transactions", () => {
     const [{ id }] = await pg.query(`SELECT id FROM wager_transactions WHERE idempotency_key = $1`, [cmd.idempotencyKey]).then((r) => r.rows);
     await expectRefused(`UPDATE wager_transactions SET request_id = 'forged' WHERE id = '${id}'`, "23001");
     await expectRefused(`UPDATE wager_transactions SET amount = 999 WHERE id = '${id}'`, "23001");
-    // Leave it applied, so the global invariant of other suites sees a clean row.
     await h.app.submitWager.execute(cmd, httpCtx());
   });
 
@@ -146,7 +140,6 @@ describe("wager transactions", () => {
   });
 
   test("a transaction can be reversed at most once", async () => {
-    // Triggers off (superuser, this session only) to isolate the partial unique index.
     const reversal = () => `
       INSERT INTO wager_transactions (id, provider_id, external_transaction_id, idempotency_key, payload_hash, wallet_id,
         player_id, round_id, game_id, kind, amount, currency, reference_external_transaction_id, reference_transaction_id,

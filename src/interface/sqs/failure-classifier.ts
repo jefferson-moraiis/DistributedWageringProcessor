@@ -11,15 +11,6 @@ export interface RetryBudget {
   retryMaxSeconds: number;
 }
 
-/**
- * What to do with a message whose processing threw:
- * - permanent (domain error, non-retryable application error — including an
- *   integrity violation, which HTTP answers with a non-retryable 500): DLQ
- *   now, not recorded as FAILED (retrying a refused write cannot succeed, and
- *   writing FAILED is not the decision the schema refused);
- * - transient or unknown: retry with exponential backoff (visibility timeout)
- *   until the attempt budget is spent, then DLQ and record the FAILED status.
- */
 export function classifyFailure(error: unknown, receiveCount: number, budget: RetryBudget): Disposition {
   if (error instanceof DomainError || (error instanceof ApplicationError && !error.retryable)) {
     return { type: "dead-letter", reason: error.code, recordFailure: false };

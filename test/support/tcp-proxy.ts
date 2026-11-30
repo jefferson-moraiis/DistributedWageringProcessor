@@ -1,11 +1,5 @@
 import type { Socket, TCPSocketListener } from "bun";
 
-/**
- * Minimal TCP proxy used to simulate a PostgreSQL outage: `cut()` drops every
- * open connection and refuses new ones; `restore()` lets traffic through
- * again. The application talks to the proxy exactly as it would to the
- * database, so the failure it sees is a real broken socket, not a mock.
- */
 export class TcpProxy {
   private listener: TCPSocketListener<{ upstream?: Socket<unknown>; buffered: Uint8Array[] }> | undefined;
   private readonly clients = new Set<Socket<{ upstream?: Socket<unknown>; buffered: Uint8Array[] }>>();
@@ -72,7 +66,6 @@ export class TcpProxy {
     return this;
   }
 
-  /** Simulates the database going away: existing sockets reset, new ones refused. */
   cut(): void {
     this.open = false;
     for (const client of this.clients) {

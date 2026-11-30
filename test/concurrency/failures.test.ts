@@ -19,11 +19,6 @@ import {
   testSqsClient,
 } from "../support/sqs";
 
-/**
- * Crashes and restarts with real processes: SIGKILL between commit and ack,
- * a publisher dying with a lease, references arriving late, and a cluster
- * restart mid-load. Each scenario ends with the global ledger invariant.
- */
 let h: Harness;
 let ds: DataSource;
 const sqs = testSqsClient();
@@ -85,7 +80,6 @@ async function publishBacklog(q: IsolatedQueues): Promise<void> {
     { instanceId: "test-drain", batchSize: 500, leaseMs: 5_000, pollIntervalMs: 50, backoff: { baseDelayMs: 100, maxDelayMs: 500 } },
   );
   while ((await worker.publishBatch()).busy) {
-    // drain
   }
   await drain(sqs, q.urls.events, 1);
 }
@@ -120,7 +114,6 @@ describe("failure recovery", () => {
       money: { amount: "30.00", currency: "BRL" },
     };
     const headers = { "Idempotency-Key": `provider-a:${externalTransactionId}`, "X-Request-Id": requestId };
-    // The process dies mid-request: the client sees the connection drop, not an answer.
     const lost = await new Api([crashing.url]).request("POST", "/wagering/transactions", body, headers).catch((e: unknown) => e);
     expect(lost).toBeInstanceOf(Error);
     expect(await crashing.exited).not.toBe(0);
@@ -142,13 +135,11 @@ describe("failure recovery", () => {
     expect(await walletSnapshot(ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
     expect(await healthy.metric("wagering_stalled_transactions_recovered_total")).toBeGreaterThanOrEqual(1);
 
-    // The provider's retry after the timeout is a plain replay.
     const retry = await new Api([healthy.url]).request("POST", "/wagering/transactions", body, headers);
     expect(retry.status).toBe(200);
     expect(retry.body).toMatchObject({ status: "PROCESSED", idempotentReplay: true, transactionId: (await rowFor())!.id });
     expect(await walletSnapshot(ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
 
-    // The recovery is logged under the original request.
     await Bun.sleep(200);
     const logs = readFileSync(healthy.logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(logs.some((r) => r.msg === "stalled transaction recovered" && r.requestId === requestId)).toBe(true);
@@ -168,7 +159,6 @@ describe("failure recovery", () => {
 
     const exitCode = await crashing.exited;
     expect(exitCode).not.toBe(0);
-    // Committed, but never acked: the message is still in flight.
     expect(await walletSnapshot(ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
     const left = await approximateCounts(sqs, q.urls.wager);
     expect(left.inFlight + left.visible).toBe(1);
@@ -182,7 +172,6 @@ describe("failure recovery", () => {
 
   test("publisher killed after claiming the outbox: another instance publishes once the lease expires", async () => {
     const q = await queuesFor("crash-outbox");
-    // The crashing publisher must start with an empty backlog, or it would die during startup.
     await publishBacklog(q);
     const crashing = await instance("crash-after-claim", {
       ...q.env,
@@ -190,12 +179,10 @@ describe("failure recovery", () => {
       ENABLE_SQS_CONSUMER: "false",
       ENABLE_PENDING_REFERENCE_WORKER: "false",
     });
-    // Events committed by "someone else" (the in-process app): the crashing publisher claims and dies.
     const wallets = await Promise.all(Array.from({ length: 5 }, () => openWallet(h.app, "10.00")));
     expect(await crashing.exited).not.toBe(0);
 
     const ids = wallets.map((w) => w.id);
-    // Committed and claimed by the dead publisher, not published.
     const stranded: { id: string }[] = await ds.query(
       `SELECT id FROM outbox_messages WHERE locked_by = 'crash-after-claim' AND published_at IS NULL`,
     );
@@ -224,7 +211,6 @@ describe("failure recovery", () => {
     const api = new Api(instances.map((i) => i.url));
     const w = await api.createWallet("100.00");
 
-    // HTTP: ROLLBACK of a WIN that has not happened yet.
     const winId = `win-${newId()}`;
     const rollback = await api.submit({
       externalTransactionId: `rb-${newId()}`,
@@ -236,7 +222,6 @@ describe("failure recovery", () => {
     });
     expect(rollback.status).toBe(202);
 
-    // Queue: REFUND first, its BET afterwards (same group, so FIFO keeps this wrong order).
     const betId = `bet-${newId()}`;
     const refund = wagerData(w, "REFUND", "25.00", { referenceExternalTransactionId: betId });
     await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${newId()}`, walletId: w.id, data: refund });
@@ -265,7 +250,6 @@ describe("failure recovery", () => {
       30_000,
       "both reversals processed",
     );
-    // 100 - 25 (BET) + 25 (REFUND) + 40 (WIN) - 40 (ROLLBACK)
     expect(await walletSnapshot(ds, w.id)).toEqual({ balance: "100.00", version: 5, entries: 5, debits: 2, credits: 3 });
     const replay = await api.transactionByExternalId("provider-a", refund.externalTransactionId);
     expect(replay.body).toMatchObject({ status: "PROCESSED" });
@@ -278,7 +262,6 @@ describe("failure recovery", () => {
     const api = new Api(first.map((i) => i.url));
     const wallets = await Promise.all(Array.from({ length: 8 }, () => api.createWallet("200.00")));
 
-    // Mixed traffic over HTTP and SQS while the cluster goes down.
     const sent: { walletId: string; key: string }[] = [];
     const queueTraffic = (async () => {
       for (let round = 0; round < 6; round++) {
@@ -311,12 +294,10 @@ describe("failure recovery", () => {
     await Promise.all([queueTraffic, httpTraffic]);
     await Promise.all(first.slice(1).map((i) => i.stop("SIGTERM")));
     for (const i of first.slice(1)) {
-      // Graceful path: consumer and workers drained, pool closed.
       expect(readFileSync(i.logFile, "utf8")).toContain('"msg":"shutdown complete"');
     }
     running = [];
 
-    // Restart: a fresh cluster finishes whatever was left in the queue.
     const second = await Promise.all(["load-1b", "load-2b", "load-3b"].map((n) => instance(n, q.env)));
     await waitFor(drained(q.urls.wager), 60_000, "queue drained after restart");
 

@@ -1,10 +1,3 @@
-/**
- * bun run migration:run      apply pending migrations
- * bun run migration:revert   revert the last applied migration
- * bun run migration:show     list applied / pending migrations
- * bun scripts/migrate.ts grant   create/refresh the service's least-privilege role
- *                                (RUNTIME_DB_ROLE / RUNTIME_DB_PASSWORD)
- */
 import "reflect-metadata";
 import { createDataSource } from "../src/infrastructure/persistence/data-source";
 import { grantRuntimeRole } from "../src/infrastructure/persistence/runtime-role";

@@ -20,7 +20,6 @@ import {
   wager,
 } from "../support/harness";
 
-/** Use cases against the real schema (PostgreSQL in a container), no mocks. */
 let h: Harness;
 
 beforeAll(async () => {
@@ -60,7 +59,6 @@ describe("wallet opening", () => {
     expect(await walletSnapshot(h.ds, w.id)).toEqual({ balance: "1000.00", version: 1, entries: 1, debits: 0, credits: 1 });
     const [opening] = await h.ds.query(`SELECT kind, status, provider_id FROM wager_transactions WHERE wallet_id = $1`, [w.id]);
     expect(opening).toEqual({ kind: "OPENING", status: "PROCESSED", provider_id: "internal" });
-    // EVT-01: the OPENING is a processed transaction too, so both events go out, in the same commit.
     const [{ id: openingId }] = await h.ds.query(`SELECT id FROM wager_transactions WHERE wallet_id = $1`, [w.id]);
     expect(await outboxEvents([w.id, openingId])).toEqual(["WagerTransactionProcessed", "WalletBalanceChanged"]);
   });
@@ -160,7 +158,7 @@ describe("BET / WIN / LOSS / REFUND / ROLLBACK", () => {
 
     const win = wager(w, "WIN", "50.00");
     await submit(win);
-    await submit(wager(w, "BET", "55.00")); // spends the WIN
+    await submit(wager(w, "BET", "55.00"));
     const rollback = await submit(wager(w, "ROLLBACK", "50.00", { referenceExternalTransactionId: win.externalTransactionId }));
     expect(rollback.result).toMatchObject({ status: "REJECTED", failureCode: FailureCode.ReversalInsufficientFunds });
 
@@ -193,7 +191,7 @@ describe("idempotency", () => {
     const w = await openWallet(h.app, "100.00");
     const bet = wager(w, "BET", "40.00");
     const first = await submit(bet);
-    await submit(wager(w, "BET", "10.00")); // balance moves on
+    await submit(wager(w, "BET", "10.00"));
     const replay = await submit(bet);
     expect(replay.result).toEqual({ ...first.result, idempotentReplay: true });
     expect(replay.result.balance).toEqual({ amount: "60.00", currency: "BRL" });
@@ -205,7 +203,7 @@ describe("idempotency", () => {
     const w = await openWallet(h.app, "1.00");
     const bet = wager(w, "BET", "2.00");
     const first = await submit(bet);
-    await submit(wager(w, "WIN", "100.00")); // now it would be affordable
+    await submit(wager(w, "WIN", "100.00"));
     expect((await submit(bet)).result).toEqual({ ...first.result, idempotentReplay: true });
   });
 
@@ -215,7 +213,6 @@ describe("idempotency", () => {
     await submit(bet);
     await expect(submit({ ...bet, money: brl("11.00") })).rejects.toBeInstanceOf(IdempotencyConflictError);
     await expect(submit({ ...bet, roundId: "another-round" })).rejects.toBeInstanceOf(IdempotencyConflictError);
-    // "10.0" normalizes to "10.00": same payload.
     expect((await submit({ ...bet, money: Money.from({ amount: "10.0", currency: "BRL" }) })).result.idempotentReplay).toBe(true);
   });
 
@@ -241,7 +238,6 @@ describe("out-of-order references (PENDING_REFERENCE)", () => {
     expect(await outboxEvents([parked.result.transactionId!])).toEqual(["WagerTransactionPendingReference"]);
 
     await submit(bet);
-    // The BET woke the dependent up: due right now.
     const claims = await h.app.pendingReferenceQueue.claimDue(50, 5_000);
     expect(claims.map((c) => c.transactionId)).toContain(parked.result.transactionId!);
     expect(await h.app.resolvePendingReference.execute(parked.result.transactionId!, "c")).toBe("resolved");
@@ -257,7 +253,6 @@ describe("out-of-order references (PENDING_REFERENCE)", () => {
     const parked = await submit(rollback);
     const id = parked.result.transactionId!;
 
-    // Policy in the harness: 3 attempts.
     const results = [];
     for (let i = 0; i < 3; i++) results.push(await h.app.resolvePendingReference.execute(id, "c"));
     expect(results).toEqual(["rescheduled", "rescheduled", "rejected"]);
@@ -270,7 +265,6 @@ describe("out-of-order references (PENDING_REFERENCE)", () => {
 });
 
 describe("intake status (PENDING) and interrupted requests", () => {
-  /** What a request that died right after intake leaves behind: the PENDING row and nothing else. */
   async function interruptedAfterIntake(cmd: WagerCommand) {
     const ctx = httpCtx();
     expect(await h.app.intake.register(cmd, computeWagerPayloadHash(cmd), ctx)).toBe("registered");
@@ -294,7 +288,7 @@ describe("intake status (PENDING) and interrupted requests", () => {
     expect(pending.processedAt).toBeUndefined();
     expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
     expect(await outboxRequestIds(pending.id)).toEqual([]);
-    await submit(cmd); // leave nothing PENDING behind for other suites
+    await submit(cmd);
   });
 
   test("a retry with the same key applies the PENDING transaction once; later retries are replays", async () => {
@@ -364,11 +358,9 @@ describe("intake status (PENDING) and interrupted requests", () => {
     await writer.connect();
     await writer.startTransaction();
     try {
-      // A writer in the middle of settling this wallet holds its row lock...
       await writer.query(`SELECT 1 FROM wallets WHERE id = $1 FOR NO KEY UPDATE`, [w.id]);
       const cmd = wager(w, "BET", "1.00");
       const started = performance.now();
-      // ...and the next request is still registered at once (it would wait for lock_timeout otherwise).
       expect(await h.app.intake.register(cmd, computeWagerPayloadHash(cmd), httpCtx())).toBe("registered");
       expect(performance.now() - started).toBeLessThan(1_000);
       await writer.rollbackTransaction();
@@ -383,7 +375,6 @@ describe("intake status (PENDING) and interrupted requests", () => {
     const w = await openWallet(h.app, "100.00");
     const cmd = wager(w, "BET", "30.00");
     const { ctx, pending } = await interruptedAfterIntake(cmd);
-    // Same key, other payload: not this row's operation, so it must not decide it.
     const other = { ...cmd, money: brl("31.00") };
     expect(await h.app.recordWagerFailure.execute(other, FailureCode.ProcessingRetriesExhausted, ctx)).toBe(false);
     expect((await h.app.queries.transaction(pending.id)).status).toBe(WagerTransactionStatus.Pending);
@@ -555,8 +546,6 @@ describe("reconciliation", () => {
       const runner = h.ds.createQueryRunner();
       await runner.connect();
       try {
-        // Bypasses the integrity triggers for this session only (superuser),
-        // which is exactly the kind of out-of-band write reconciliation exists for.
         await runner.query("SET session_replication_role = replica");
         await runner.query(sql, [w.id]);
       } finally {

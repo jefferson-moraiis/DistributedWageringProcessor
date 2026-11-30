@@ -1,7 +1,6 @@
 import { WagerResult } from "../../../application/wagering/wager-command";
 import { WagerTransaction, WagerTransactionStatus } from "../../../domain/wagering/wager-transaction";
 
-/** Full transaction, as returned by the query endpoints. */
 export const transactionView = (t: WagerTransaction) => ({
   transactionId: t.id,
   providerId: t.providerId,
@@ -17,13 +16,11 @@ export const transactionView = (t: WagerTransaction) => ({
   referenceExternalTransactionId: t.referenceExternalTransactionId ?? null,
   referenceTransactionId: t.referenceTransactionId ?? null,
   balance: t.observedBalance?.toJSON() ?? null,
-  /** The request that brought the transaction in (search logs by it). */
   requestId: t.requestId ?? null,
   createdAt: t.createdAt.toISOString(),
   processedAt: t.processedAt?.toISOString() ?? null,
 });
 
-/** Answer to a submission (same shape on the first call and on replays). */
 export const submissionView = (result: WagerResult) => ({
   transactionId: result.transactionId,
   status: result.status,
@@ -32,7 +29,6 @@ export const submissionView = (result: WagerResult) => ({
   ...(result.failureCode ? { failureCode: result.failureCode } : {}),
 });
 
-/** Status of a submission (see the contract in common/error-mapping.ts). */
 export function statusForWagerResult(result: WagerResult): number {
   switch (result.status) {
     case WagerTransactionStatus.Processed:

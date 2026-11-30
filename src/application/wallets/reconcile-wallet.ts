@@ -6,19 +6,12 @@ export interface ReconciliationReport {
   walletId: string;
   storedBalance: MoneyProps;
   calculatedBalance: MoneyProps;
-  /** stored - calculated */
   difference: MoneyProps;
   consistent: boolean;
   checkedEntries: number;
-  /** Machine-readable list of what did not match (empty when consistent). */
   issues: string[];
 }
 
-/**
- * Rebuilds the balance from the ledger and compares it with the materialized
- * balance. Divergences are never corrected here: they are logged at error
- * level, counted in a metric and reported in the response.
- */
 export interface ReconcileWallet {
   execute(walletId: string): Promise<ReconciliationReport>;
 }

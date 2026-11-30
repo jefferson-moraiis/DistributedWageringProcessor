@@ -1,11 +1,6 @@
 import { Logger } from "../application/ports";
 import { BackgroundService } from "../infrastructure/workers/background-service";
 
-/**
- * Starts the background services and stops them in stages on SIGTERM:
- * every stage stops in parallel, stages one after the other (stop pulling
- * new work first, drain the outbox last), then the resources are closed.
- */
 export class ServiceLifecycle {
   constructor(
     private readonly stages: readonly (readonly BackgroundService[])[],

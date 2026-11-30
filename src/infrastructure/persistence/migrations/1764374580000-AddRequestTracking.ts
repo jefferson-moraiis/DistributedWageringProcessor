@@ -1,14 +1,5 @@
 import { MigrationInterface, QueryRunner } from "typeorm";
 
-/**
- * Request tracking and intake status.
- *
- * - `request_id`: end-to-end id of the request (HTTP X-Request-Id or the SQS
- *   messageId) that brought the transaction in. Immutable, like the payload.
- * - transactions are now persisted as PENDING at intake, before they are
- *   applied. `wt_stalled_pending_ix` serves the worker that finishes the ones
- *   left PENDING by an interrupted request.
- */
 export class AddRequestTracking1764374580000 implements MigrationInterface {
   name = "AddRequestTracking1764374580000";
 
@@ -27,7 +18,6 @@ export class AddRequestTracking1764374580000 implements MigrationInterface {
   }
 }
 
-/** The update guard of AddIntegrityGuards, with request_id among the immutable columns when `withRequestId`. */
 function guardFunction(withRequestId: boolean): string {
   const cols = (alias: "NEW" | "OLD") =>
     [

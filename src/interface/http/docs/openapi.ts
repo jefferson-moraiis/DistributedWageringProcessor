@@ -2,11 +2,6 @@ import { Permission } from "../../../application/auth/principal";
 import { FAILURE_CODES } from "../../../domain/wagering/failure-code";
 import { EXTERNAL_KINDS, WagerTransactionStatus } from "../../../domain/wagering/wager-transaction";
 
-/**
- * OpenAPI 3.1 description of the HTTP API, served at GET /openapi.json and
- * rendered by Scalar at GET /docs. Enums come from the domain so the document
- * cannot drift from the code (kinds, statuses, failure codes).
- */
 const money = {
   type: "object",
   required: ["amount", "currency"],

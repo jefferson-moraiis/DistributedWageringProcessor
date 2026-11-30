@@ -20,10 +20,6 @@ import {
 } from "../support/sqs";
 import { TcpProxy } from "../support/tcp-proxy";
 
-/**
- * The real consumer against a real SQS emulator and PostgreSQL. Each test
- * gets its own queues; MAX_ATTEMPTS = 3 so the retry budget is reached fast.
- */
 const MAX_ATTEMPTS = 3;
 let h: Harness;
 let sqs: SQSClient;
@@ -193,13 +189,11 @@ describe("SQS consumer", () => {
     const stopped = lines.map((l) => JSON.parse(l) as Record<string, unknown>).find((r) => r.msg === "sqs consumer stopped");
     expect(stopped).toMatchObject({ timedOut: true, abandoned: 1 });
 
-    // The handler finishes after the deadline: it commits, but does not touch the broker any more.
     release();
     await waitFor(async () => (await walletSnapshot(h.ds, w.id)).debits === 1, 10_000, "late commit");
     await Bun.sleep(300);
     const counts = await approximateCounts(sqs, q.urls.wager);
     expect(counts.visible + counts.inFlight).toBe(1);
-    // A new consumer gets the redelivery, which the inbox absorbs: still one debit.
     running(consumerFor(q));
     await waitFor(queueEmpty(q.urls.wager), 20_000, "redelivery acked");
     expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "9.00", debits: 1 });
@@ -211,8 +205,6 @@ describe("SQS consumer", () => {
     const data = betData(w, "10.00");
     const messageId = `msg-${uuid()}`;
     const before = await metricValue(h.metrics, "wagering_duplicates_total", { layer: "inbox" });
-    // Different deduplication ids defeat the broker's FIFO dedup on purpose:
-    // the database is the guarantee, not the broker.
     for (let i = 0; i < 3; i++) {
       await sendWagerMessage(sqs, q.urls.wager, { messageId, walletId: w.id, data, deduplicationId: `${messageId}-${i}` });
     }
@@ -250,7 +242,6 @@ describe("SQS consumer", () => {
     const q = await isolatedQueues("permanent");
     const w = await openWallet(h.app, "100.00");
     const conflicting = betData(w, "10.00");
-    // Already submitted over HTTP with 10.00; the queue now carries the same key with 99.00.
     await h.app.submitWager.execute(wager(w, "BET", "10.00", { externalTransactionId: conflicting.externalTransactionId }), {
       source: "http",
       requestId: uuid(),
@@ -320,7 +311,6 @@ describe("SQS consumer", () => {
     proxy.cut();
     const data = betData(w, "15.00");
     await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data });
-    // More attempts than the outage lasts, so the message is not dead-lettered.
     running(consumerFor(q, { app: viaProxy.app, maxAttempts: 20 }));
 
     await Bun.sleep(3_000);
@@ -349,7 +339,6 @@ describe("SQS consumer", () => {
       }),
     );
     expect(received.Messages?.length).toBeGreaterThan(0);
-    // A consumer that is not running (as after SIGTERM) releases instead of processing.
     await consumerFor(q).handleBatch(received.Messages ?? []);
     await waitFor(async () => (await approximateCounts(sqs, q.urls.wager)).visible === 3, 10_000, "visibility reset");
     expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00" });

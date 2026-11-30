@@ -9,9 +9,7 @@ import { Clock, IdGenerator, Logger, Metrics, UnitOfWork } from "../ports";
 export interface CreateWalletCommand {
   playerId: string;
   initialBalance: Money;
-  /** End-to-end id of the request (stored on the OPENING transaction, carried by its event). */
   requestId: string;
-  /** Caller-level chain id; defaults to the requestId. */
   correlationId?: string | undefined;
 }
 
@@ -23,12 +21,6 @@ export interface CreateWalletDeps {
   logger: Logger;
 }
 
-/**
- * Opens a wallet. A positive initial balance becomes an internal OPENING
- * transaction plus its CREDIT ledger entry, in the same SQL transaction as
- * the wallet row. A second wallet for the same (playerId, currency) fails on
- * the unique constraint and surfaces as WalletAlreadyExistsError.
- */
 export interface CreateWallet {
   execute(cmd: CreateWalletCommand): Promise<Wallet>;
 }
@@ -75,7 +67,6 @@ export class CreateWalletUseCase implements CreateWallet {
           correlationId: cmd.correlationId ?? cmd.requestId,
           occurredAt: now,
         });
-        // Like any applied transaction: processed + balance changed, same commit (EVT-01).
         await scope.outbox.enqueue([
           OutboxMessage.enqueue(WagerTransactionProcessed.from(tx, ctx(this.deps.ids.next()))),
           OutboxMessage.enqueue(WalletBalanceChanged.from(wallet, openingEntry, ctx(this.deps.ids.next()))),
@@ -85,7 +76,6 @@ export class CreateWalletUseCase implements CreateWallet {
       return { wallet, openingRecorded: false };
     });
 
-    // After the commit, and only for an OPENING that exists (OBS-01).
     if (openingRecorded) {
       this.deps.metrics.transactionDecided({ source: "http", kind: "OPENING", status: "PROCESSED" });
     }

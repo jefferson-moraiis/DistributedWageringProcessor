@@ -22,11 +22,9 @@ export function testSqsClient(): SQSClient {
 export interface IsolatedQueues {
   names: { wager: string; dlq: string; events: string };
   urls: QueueUrls;
-  /** Env vars pointing a spawned instance at these queues. */
   env: Record<string, string>;
 }
 
-/** Per-test queues so tests never see each other's messages. */
 export async function createIsolatedQueues(sqs: SQSClient, label: string, maxAttempts = 3, visibility = 5): Promise<IsolatedQueues> {
   const prefix = `t${Date.now().toString(36)}-${label}`.slice(0, 40);
   const names = {
@@ -58,10 +56,8 @@ export interface WagerMessageInput {
   messageId: string;
   walletId: string;
   data: Record<string, unknown>;
-  /** Defaults to messageId; override to send the same message twice through FIFO dedup. */
   deduplicationId?: string;
   groupId?: string;
-  /** Optional producer request id (the consumer falls back to messageId). */
   requestId?: string;
 }
 
@@ -99,7 +95,6 @@ export async function approximateCounts(sqs: SQSClient, url: string): Promise<{ 
   };
 }
 
-/** Receives (and deletes) everything currently in a queue. */
 export async function drain(sqs: SQSClient, url: string, emptyRounds = 2): Promise<Message[]> {
   const all: Message[] = [];
   let empty = 0;

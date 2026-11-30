@@ -1,18 +1,5 @@
 import { DataSource } from "typeorm";
 
-/**
- * Least-privilege role for the running service (DB-01). Migrations run as the
- * schema owner; the service connects as this role, which can only do what the
- * code does:
- *
- *   wallets, wager_transactions, outbox_messages      SELECT, INSERT, UPDATE
- *   wallet_ledger_entries, inbox_messages,
- *   unknown_wallet_rejections                          SELECT, INSERT
- *   sequences                                          USAGE, SELECT
- *
- * No DELETE, TRUNCATE, DDL, ownership, superuser or SET session_replication_role
- * (which would skip the triggers). Idempotent: run it after every migration.
- */
 const WRITE_ONCE = ["wallet_ledger_entries", "inbox_messages", "unknown_wallet_rejections"];
 const MUTABLE = ["wallets", "wager_transactions", "outbox_messages"];
 const ROLE = /^[a-z_][a-z0-9_]{0,62}$/;

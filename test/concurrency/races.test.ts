@@ -5,11 +5,6 @@ import { assertGlobalLedgerInvariant, startDataSource, walletSnapshot } from "..
 import { Instance, startInstance, stopAll, waitFor } from "../support/instances";
 import { approximateCounts, createIsolatedQueues, deleteQueues, IsolatedQueues, sendWagerMessage, testSqsClient } from "../support/sqs";
 
-/**
- * Real parallelism: three separate OS processes (each with its own pool,
- * consumer and workers) hit the same PostgreSQL and the same queue. Requests
- * are fired together and spread round-robin across the instances.
- */
 let ds: DataSource;
 let instances: Instance[];
 let api: Api;
@@ -80,7 +75,6 @@ describe("concurrency", () => {
     const rejected = responses.filter((r) => r.body.failureCode === "INSUFFICIENT_FUNDS");
     expect(processed).toHaveLength(50);
     expect(rejected).toHaveLength(30);
-    // Every balance observed by a processed bet is distinct: no two writers saw the same version.
     expect(new Set(processed.map((r) => r.body.balance?.amount)).size).toBe(50);
     expect(await walletSnapshot(ds, w.id)).toEqual({ balance: "0.00", version: 51, entries: 51, debits: 50, credits: 1 });
     expect(await Promise.all(instances.map((i) => i.metric("wagering_lock_conflicts_total", { reason: "contended" })))).toSatisfy(
@@ -120,7 +114,6 @@ describe("concurrency", () => {
         };
         const messageId = `msg-${newId()}`;
         sends.push(sendWagerMessage(sqs, queues.urls.wager, { messageId, walletId: w.id, data }));
-        // A duplicate delivery of every message (different broker dedup id).
         sends.push(sendWagerMessage(sqs, queues.urls.wager, { messageId, walletId: w.id, data, deduplicationId: `${messageId}-dup` }));
       }
     }

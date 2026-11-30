@@ -123,12 +123,6 @@ export function interleavingUnitOfWork(
   };
 }
 
-/**
- * Wraps a UnitOfWork so a chosen repository call fails inside the SQL
- * transaction — or, with "commit", so the work completes and the transaction
- * then fails (as a COMMIT refused by a deferred constraint would): rollback
- * after the callback has already returned.
- */
 export function failingUnitOfWork(
   inner: UnitOfWork,
   failOn: "outbox.enqueue" | "ledger.append" | "commit",

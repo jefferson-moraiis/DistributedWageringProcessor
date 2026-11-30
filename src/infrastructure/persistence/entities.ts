@@ -1,12 +1,5 @@
 import { EntitySchema } from "typeorm";
 
-/*
- * Persistence models. They are plain records mapped with EntitySchema, so the
- * domain classes carry no ORM decorators and no ORM types. Monetary columns
- * are `numeric(20,2)`; node-postgres returns them as strings, which are parsed
- * straight into Money (never through `number`).
- */
-
 export interface WalletRecord {
   id: string;
   playerId: string;

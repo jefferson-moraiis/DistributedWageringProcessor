@@ -4,24 +4,14 @@ import { ExecutionContext, WagerCommand, WagerOutcome } from "../application/wag
 import { IntakeResult, WagerIntake } from "../application/wagering/wager-intake";
 import { OutboxMessage } from "../domain/messaging/outbox-message";
 
-/*
- * Test-only crash points (FAULT_INJECTION; forced off in production).
- *
- * Each one is a decorator over a port: the production classes carry no test
- * hooks, and the container wraps the real implementation only when a fault
- * is configured. Liskov holds: the decorator is a drop-in for the port.
- */
-
 export type FaultInjection = "none" | "crash-after-intake" | "crash-after-commit-before-ack" | "crash-after-outbox-claim";
 
 function crash(logger: Logger, point: string, fields: Record<string, unknown> = {}): Promise<never> {
   logger.warn(`fault injection: crashing ${point}`, fields);
   process.kill(process.pid, "SIGKILL");
-  // SIGKILL is not instantaneous; never let the caller continue.
   return new Promise<never>(() => undefined);
 }
 
-/** Dies right after the PENDING row is committed, before the transaction is applied. */
 export class CrashAfterIntake implements WagerIntake {
   constructor(
     private readonly inner: WagerIntake,
@@ -35,7 +25,6 @@ export class CrashAfterIntake implements WagerIntake {
   }
 }
 
-/** Dies after the settlement committed, before the caller (SQS consumer) acks the message. */
 export class CrashAfterCommit implements SubmitWagerTransaction {
   constructor(
     private readonly inner: SubmitWagerTransaction,
@@ -48,7 +37,6 @@ export class CrashAfterCommit implements SubmitWagerTransaction {
   }
 }
 
-/** Dies holding a fresh outbox lease, before anything is published. */
 export class CrashAfterOutboxClaim implements OutboxStore {
   constructor(
     private readonly inner: OutboxStore,

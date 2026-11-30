@@ -1,7 +1,6 @@
 import { WalletLedgerEntry } from "../../../domain/ledger/wallet-ledger-entry";
 import { Wallet } from "../../../domain/wallet/wallet";
 
-/** Domain -> JSON. Money leaves only as decimal strings. */
 export const walletView = (w: Wallet) => ({
   id: w.id,
   playerId: w.playerId,

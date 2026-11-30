@@ -14,9 +14,7 @@ export interface Metrics {
   outboxPublishFailed(count: number): void;
   outboxBacklog(pending: number, oldestAgeSeconds: number): void;
   pendingReference(outcome: "parked" | "resolved" | "rejected" | "rescheduled"): void;
-  /** A transaction left PENDING by an interrupted request was finished by the worker. */
   stalledTransactionRecovered(): void;
-  /** Transactions registered at intake and not applied yet. */
   pendingIntake(pending: number, oldestAgeSeconds: number): void;
   reconciliation(consistent: boolean): void;
 }

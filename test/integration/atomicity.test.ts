@@ -7,12 +7,6 @@ import { RecordWagerFailureUseCase } from "../../src/application/wagering/record
 import { FailureCode } from "../../src/domain/wagering/failure-code";
 import { failingUnitOfWork, Harness, metricValue, openWallet, startHarness, uuid, wager } from "../support/harness";
 
-/**
- * Transaction row, wallet balance, ledger entry, inbox record and outbox
- * event commit together or not at all. A failure injected at the last write
- * of the settlement must leave no trace of the others — only the PENDING row
- * committed at intake, which is exactly what makes the interruption visible.
- */
 let h: Harness;
 
 beforeAll(async () => {
@@ -67,7 +61,6 @@ describe("atomicity between wallet, ledger, inbox and outbox", () => {
     };
     await expect(submitWith("outbox.enqueue").execute(cmd, ctx)).rejects.toThrow("injected failure");
     expect(await traces(w.id, cmd.idempotencyKey, messageId)).toMatchObject({ transactions: 0, inbox: 0 });
-    // The redelivery (same message) is the recovery: applied once, with its receipt.
     expect((await h.app.submitWager.execute(cmd, ctx)).result).toMatchObject({ status: "PROCESSED", idempotentReplay: false });
     expect(await traces(w.id, cmd.idempotencyKey, messageId)).toMatchObject({ transactions: 1, inbox: 1 });
   });
@@ -83,11 +76,9 @@ describe("atomicity between wallet, ledger, inbox and outbox", () => {
       await expect(submitWith(failOn).execute(cmd, ctx)).rejects.toThrow("injected failure");
 
       expect(await walletSnapshot(h.ds, w.id)).toEqual({ balance: "100.00", version: 1, entries: 1, debits: 0, credits: 1 });
-      // Only the intake survives: the transaction is visible as PENDING, with the request that brought it.
       expect(await traces(w.id, cmd.idempotencyKey, messageId)).toEqual({ transactions: 1, inbox: 0, outbox: outboxBefore });
       expect(await intakeRow(cmd.idempotencyKey)).toEqual({ status: "PENDING", request_id: messageId, processed_at: null });
 
-      // The retry with the same key applies the PENDING row exactly once.
       const ok = await h.app.submitWager.execute(cmd, ctx);
       expect(ok).toMatchObject({ duplicateMessage: false, result: { status: "PROCESSED", balance: { amount: "70.00" } } });
       expect(await traces(w.id, cmd.idempotencyKey, messageId)).toMatchObject({ transactions: 1, inbox: 0 });
@@ -134,7 +125,6 @@ describe("atomicity between wallet, ledger, inbox and outbox", () => {
     expect((await traces(w.id, "-", "-")).outbox).toBe(outboxAfterFirst);
     expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "90.00", debits: 1 });
 
-    // Same messageId, different payload: a broken producer, surfaced as a conflict.
     await expect(
       h.app.submitWager.execute(cmd, { ...ctx, inbox: { ...ctx.inbox, payloadHash: "b".repeat(64) } }),
     ).rejects.toMatchObject({ code: "INBOX_MESSAGE_CONFLICT" });

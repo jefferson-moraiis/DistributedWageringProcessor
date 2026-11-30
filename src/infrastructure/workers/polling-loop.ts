@@ -1,10 +1,5 @@
 import { Logger } from "../../application/ports";
 
-/**
- * Runs `tick` repeatedly. When a tick reports it did a full batch, the next
- * one starts immediately (drain mode); otherwise it waits `intervalMs`.
- * Errors back off exponentially up to 30s so a dead dependency is not hammered.
- */
 export class PollingLoop {
   private running = false;
   private loop: Promise<void> | undefined;
@@ -23,7 +18,6 @@ export class PollingLoop {
     this.loop = this.run();
   }
 
-  /** Stops scheduling new ticks and waits for the current one to finish. */
   async stop(): Promise<void> {
     this.running = false;
     this.wake?.();

@@ -4,14 +4,6 @@ import { sql } from "../typeorm-repositories";
 import { guarded } from "./guarded";
 import { ClaimRow, toClaim } from "./transaction-claim";
 
-/**
- * Leases due PENDING_REFERENCE rows. The claim pushes next_reference_attempt_at
- * forward by the lease, so another instance will not pick the same row; if the
- * claimer dies, the row becomes due again when the lease ends.
- *
- * This short transaction locks only transaction rows (no wallet), so it can
- * never deadlock with the submit path (wallet -> transaction rows).
- */
 export class PgPendingReferenceQueue implements PendingReferenceQueue {
   constructor(private readonly dataSource: DataSource) {}
 

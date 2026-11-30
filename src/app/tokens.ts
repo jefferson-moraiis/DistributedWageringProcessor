@@ -1,8 +1,3 @@
-/**
- * Injection tokens. Controllers depend on these narrow ports (one use case or
- * one read interface each), never on the whole container (dependency
- * inversion + interface segregation).
- */
 export const TOKENS = {
   createWallet: Symbol("CreateWallet"),
   reconcileWallet: Symbol("ReconcileWallet"),

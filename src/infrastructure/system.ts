@@ -6,7 +6,6 @@ export class SystemClock implements Clock {
   }
 }
 
-/** UUIDv7: time-ordered, so primary-key inserts stay append-mostly in the B-tree. */
 export class UuidV7Generator implements IdGenerator {
   next(): string {
     return Bun.randomUUIDv7();

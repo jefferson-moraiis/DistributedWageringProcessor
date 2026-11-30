@@ -7,26 +7,14 @@ import { WagerDecisionRecorder } from "./decision-recorder";
 import { ExecutionContext } from "./wager-command";
 
 export interface DecisionRequest {
-  /** Undecided transaction (PENDING or PENDING_REFERENCE) of `wallet`. */
   tx: WagerTransaction;
-  /** Locked by the caller in this same scope. */
   wallet: Wallet;
-  /** The caller's retry step: `first` for a new transaction, `next` for a re-evaluation. */
   retry: ReferenceRetryDecision;
-  /** INSERT (no row yet) or UPDATE (PENDING from intake, or PENDING_REFERENCE). */
   isNew: boolean;
   ctx: ExecutionContext;
   at: Date;
 }
 
-/**
- * The part of a decision that is the same for the first evaluation (submit)
- * and every later one (pending-reference worker): resolve the reference,
- * build the input of the pure `settleWagerTransaction`, and record the
- * outcome — all through the caller's TransactionScope, so in the caller's
- * SQL transaction. Locks, the source status and the retry step stay with the
- * caller; only the decision itself is shared, so the two paths cannot drift.
- */
 export class WagerDecider {
   constructor(
     private readonly ids: IdGenerator,

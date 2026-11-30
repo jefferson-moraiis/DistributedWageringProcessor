@@ -4,13 +4,6 @@ import { sql } from "../typeorm-repositories";
 import { guarded } from "./guarded";
 import { ClaimRow, toClaim } from "./transaction-claim";
 
-/**
- * Transactions left PENDING: registered at intake, never applied because the
- * request was interrupted (process killed, connection lost) after the intake
- * commit. The claim bumps updated_at, which works as a lease: the row is not
- * stalled again until another `stalledAfterMs` passes. Locks only transaction
- * rows, like the pending-reference claim, so it cannot deadlock with submit.
- */
 export class PgStalledTransactionQueue implements StalledTransactionQueue {
   constructor(private readonly dataSource: DataSource) {}
 

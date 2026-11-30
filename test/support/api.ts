@@ -48,7 +48,6 @@ export async function bearerFor(caller: Caller): Promise<Record<string, string>>
   return { authorization: `Bearer ${token}` };
 }
 
-/** Thin HTTP client over one or more instances (round-robin). */
 export class Api {
   private next = 0;
 

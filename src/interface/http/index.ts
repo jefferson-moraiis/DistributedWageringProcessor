@@ -12,7 +12,6 @@ import { CreateWalletController } from "./wallets/create-wallet.controller";
 import { ReconcileWalletController } from "./wallets/reconcile-wallet.controller";
 import { WalletQueriesController } from "./wallets/wallet-queries.controller";
 
-/** Business endpoints: one controller per use case / read model. */
 export const BUSINESS_CONTROLLERS = [
   CreateWalletController,
   WalletQueriesController,
@@ -21,13 +20,8 @@ export const BUSINESS_CONTROLLERS = [
   WagerTransactionQueriesController,
 ];
 
-/** Always on, even on worker-only instances (probes and scrapes). */
 export const OPERATIONS_CONTROLLERS = [HealthController, MetricsController];
 
-/**
- * HTTP pipeline, in order: request ids + log context, access log, error
- * filter, API reference.
- */
 export function configureHttpPipeline(
   app: INestApplication,
   logger: Logger,

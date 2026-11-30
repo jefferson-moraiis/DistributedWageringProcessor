@@ -2,12 +2,6 @@ import { SendMessageBatchCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { EventPublisher, PublishResult } from "../../application/ports";
 import { OutboxMessage } from "../../domain/messaging/outbox-message";
 
-/**
- * Publishes outbox events to a FIFO queue.
- * - MessageGroupId = aggregateId (ordering per aggregate at the broker);
- * - MessageDeduplicationId = eventId (broker-side dedup inside its 5-minute
- *   window — an optimization; consumers must still dedup by eventId).
- */
 export class SqsEventPublisher implements EventPublisher {
   constructor(
     private readonly sqs: SQSClient,

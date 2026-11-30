@@ -8,16 +8,6 @@ export interface TransactionClaimWorkerOptions {
   pollIntervalMs: number;
 }
 
-/**
- * Polls for a batch of claimed transactions and handles each one in its own
- * unit of work, inside a log context carrying the transaction's original
- * requestId, so the logs of a resumed transaction join the request that
- * created it. A failed item is left to its lease and picked up again later.
- *
- * What to claim and how to handle it are injected: one class serves the
- * pending-reference and stalled-transaction workers (open for extension,
- * closed for modification).
- */
 export class TransactionClaimWorker implements BackgroundService {
   private readonly loop: PollingLoop;
 
@@ -39,7 +29,6 @@ export class TransactionClaimWorker implements BackgroundService {
     return this.loop.stop();
   }
 
-  /** One claim/handle cycle. Public so tests can drive it deterministically. */
   async runBatch(): Promise<{ busy: boolean; processed: number }> {
     const claims = await this.claim(this.options.batchSize);
     for (const claim of claims) {

@@ -1,11 +1,5 @@
 import { MigrationInterface, QueryRunner } from "typeorm";
 
-/**
- * Durable decision for requests that name a wallet that does not exist
- * (WALLET_NOT_FOUND). wager_transactions keeps its FK to wallets, so these
- * live in their own table, with the same idempotency guarantees: one row per
- * key and per provider transaction, immutable once written.
- */
 export class AddUnknownWalletRejections1764374640000 implements MigrationInterface {
   name = "AddUnknownWalletRejections1764374640000";
 

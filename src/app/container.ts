@@ -47,11 +47,9 @@ export interface ApplicationDeps {
   clock?: Clock;
   ids?: IdGenerator;
   referenceRetry?: ReferenceRetryPolicyConfig;
-  /** Test-only crash point inside the use cases (the others wrap transport-level ports). */
   faultInjection?: FaultInjection;
 }
 
-/** Use cases wired to TypeORM. No HTTP, no SQS: reusable from tests and scripts. */
 export function buildApplication(deps: ApplicationDeps) {
   const clock = deps.clock ?? new SystemClock();
   const ids = deps.ids ?? new UuidV7Generator();
@@ -201,7 +199,6 @@ export async function buildContainer(config: AppConfig, logger: Logger): Promise
   };
 }
 
-/** Services that take in or resume work; stopped first on shutdown. */
 function buildIntakeServices(
   config: AppConfig,
   app: Application,
@@ -250,7 +247,6 @@ function buildIntakeServices(
   return services;
 }
 
-/** The outbox relay; stopped last so it can flush what the intake stage committed. */
 function buildRelayServices(
   config: AppConfig,
   app: Application,

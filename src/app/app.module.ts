@@ -14,7 +14,6 @@ import type { Container } from "./container";
 import type { ServiceLifecycle } from "./service-lifecycle";
 import { TOKENS } from "./tokens";
 
-/** Bridges Nest's lifecycle hooks to the ServiceLifecycle (start workers, staged stop, close resources). */
 @Injectable()
 class LifecycleHooks implements OnApplicationBootstrap, BeforeApplicationShutdown, OnApplicationShutdown {
   constructor(@Inject(TOKENS.lifecycle) private readonly lifecycle: ServiceLifecycle) {}
@@ -32,10 +31,6 @@ class LifecycleHooks implements OnApplicationBootstrap, BeforeApplicationShutdow
   }
 }
 
-/**
- * Composition root for Nest: every controller receives exactly the port it
- * needs, bound here from the container.
- */
 @Module({})
 export class AppModule {
   static register(container: Container): DynamicModule {

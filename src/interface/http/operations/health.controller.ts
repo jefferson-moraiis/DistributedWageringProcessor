@@ -4,7 +4,6 @@ import type { ReadinessCheck } from "../../../application/health/readiness";
 import { TOKENS } from "../../../app/tokens";
 import { Public } from "../auth/access-rule";
 
-/** Unauthenticated by design (README §2). Liveness never touches dependencies; readiness checks all of them. */
 @Controller("health")
 @Public()
 export class HealthController {

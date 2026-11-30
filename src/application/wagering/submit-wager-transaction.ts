@@ -23,7 +23,6 @@ import { WagerDecider } from "./wager-decider";
 import { WagerIntake } from "./wager-intake";
 import { ObservedAttempt, WagerOutcomeObserver } from "./wager-outcome-observer";
 
-/** Entry point shared by HTTP, SQS and the stalled-transaction worker. */
 export interface SubmitWagerTransaction {
   execute(cmd: WagerCommand, ctx: ExecutionContext): Promise<WagerOutcome>;
 }
@@ -41,24 +40,6 @@ export interface SubmitWagerDeps {
 
 type InboxContext = NonNullable<ExecutionContext["inbox"]>;
 
-/**
- * Single entry point for BET / WIN / LOSS / REFUND / ROLLBACK.
- *
- * Step 1, intake (own commit, HTTP only): the transaction is stored as
- * PENDING, so an interrupted request is never invisible. Queue deliveries
- * skip it: the message is their durable record until it is acked.
- *
- * Step 2, settlement (one SQL transaction per attempt):
- *   1. inbox insert (queue only)       -> duplicate delivery stops here
- *   2. SELECT wallet FOR NO KEY UPDATE -> per-wallet serialization point
- *   3. idempotency lookup              -> replay, conflict, or the PENDING row to apply
- *   4. settle (pure domain)            -> processed / rejected / pending reference
- *   5. tx row + wallet + ledger + outbox, then COMMIT
- *
- * Lost races (unique violation, deadlock, version check) are retried from
- * scratch; the retry sees the winner's commit and turns into a replay, so no
- * retry can duplicate an effect.
- */
 export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
   private readonly observer: WagerOutcomeObserver;
 
@@ -70,11 +51,6 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
     const started = performance.now();
     const payloadHash = computeWagerPayloadHash(cmd);
     try {
-      // HTTP has no durable record of the request but this one. A queue
-      // delivery does — the message itself, until it is acked — so it skips
-      // the separate intake and creates its row in the settlement, together
-      // with its inbox receipt: nothing becomes recoverable without being
-      // accepted by the receipt (SOL-01). The redelivery is its recovery.
       if (!ctx.inbox) await this.deps.intake.register(cmd, payloadHash, ctx);
       const attempt = await retryOnConcurrencyConflict(() => this.settle(cmd, payloadHash, ctx), {
         operation: "submit_wager_transaction",
@@ -101,13 +77,10 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
         return this.duplicateDelivery(scope, cmd, ctx.inbox);
       }
 
-      // Serialization point. Every writer of this wallet waits here until the
-      // current holder commits; READ COMMITTED then gives us its result.
       const wallet = await scope.wallets.lockById(cmd.walletId);
 
       let stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
       if (!stored) {
-        // A key already decided as WALLET_NOT_FOUND replays that decision (IDEM-01).
         const rejected = await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey);
         if (rejected) return this.rejectionReplay(rejected, payloadHash);
         const sameOperation = await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId);
@@ -133,21 +106,12 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
         return this.rejectUnknownWallet(scope, cmd, payloadHash, ctx, now);
       }
 
-      // Normally the PENDING row from intake; a fresh one only if the wallet
-      // appeared between intake and now.
       const tx = stored ?? newWagerTransaction(cmd, { id: this.deps.ids.next(), payloadHash, requestId: ctx.requestId, createdAt: now });
       await this.deps.decider.decide(scope, { tx, wallet, retry: this.deps.retryPolicy.first(now), isNew: !stored, ctx, at: now });
       return { result: toWagerResult(tx, false), duplicateMessage: false, decided: true };
     });
   }
 
-  /**
-   * No wallet, so no WagerTransaction row (FK). The decision is recorded in
-   * unknown_wallet_rejections, in the same SQL transaction as its event, so
-   * it is made once per key: there is no wallet row to lock, so concurrent
-   * identical requests are serialized by the unique index instead — the
-   * loser's insert waits for the winner, finds its row and replays it.
-   */
   private async rejectUnknownWallet(
     scope: TransactionScope,
     cmd: WagerCommand,
@@ -198,7 +162,6 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
     return { result: unknownWalletResult(true), duplicateMessage: false, decided: false };
   }
 
-  /** Inbox hit: the effects of this exact message are already committed. */
   private async duplicateDelivery(scope: TransactionScope, cmd: WagerCommand, inbox: InboxContext): Promise<ObservedAttempt> {
     const recorded = await scope.inbox.find(inbox.consumerName, inbox.messageId);
     const sameMessage =
@@ -209,7 +172,6 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
       throw new InboxPayloadConflictError(inbox.messageId);
     }
     const stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
-    // No row of either kind: a message decided before rejections were recorded.
     const result = stored ? toWagerResult(stored, true) : unknownWalletResult(true);
     return { result, duplicateMessage: true, decided: false };
   }
@@ -221,7 +183,6 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
       payloadHash: inbox.payloadHash,
       receivedAt: now,
     });
-    // Effects and inbox commit together, so "received" and "processed" coincide.
     message.markProcessed(now);
     return message;
   }
