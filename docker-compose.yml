@@ -13,7 +13,8 @@ name: wagering
 x-app-env: &app-env
   NODE_ENV: production
   LOG_LEVEL: info
-  DATABASE_URL: postgres://postgres:postgres@postgres:5432/wagering
+  # Least-privilege runtime role (DB-01); the migrate service owns the schema and creates it.
+  DATABASE_URL: postgres://wagering_app:wagering_app@postgres:5432/wagering
   DB_POOL_SIZE: "20"
   AWS_ENDPOINT_URL: http://sqs:4566
   AWS_REGION: us-east-1
@@ -30,7 +31,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: wagering
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -46,7 +47,7 @@ services:
       SERVICES: sqs
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     healthcheck:
       test:
         - CMD-SHELL
@@ -59,9 +60,11 @@ services:
 
   migrate:
     build: .
-    command: ["bun", "scripts/migrate.ts", "run"]
+    command: ["sh", "-c", "bun scripts/migrate.ts run && bun scripts/migrate.ts grant"]
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/wagering
+      RUNTIME_DB_ROLE: wagering_app
+      RUNTIME_DB_PASSWORD: wagering_app
     depends_on:
       postgres:
         condition: service_healthy
@@ -90,7 +93,7 @@ services:
   lb:
     image: nginx:1.27-alpine
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     volumes:
       - ./infra/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
