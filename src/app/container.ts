@@ -146,7 +146,7 @@ export async function buildContainer(config: AppConfig, logger: Logger): Promise
     logger,
   );
 
-  const readiness = new ReadinessCheck([new PostgresHealthIndicator(dataSource), new SqsHealthIndicator(sqs, queues.wager)]);
+  const readiness = new ReadinessCheck([new PostgresHealthIndicator(dataSource), new SqsHealthIndicator(sqs, queues.wager)], logger);
   return { config, logger, metrics, dataSource, sqs, queues, app, readiness, lifecycle };
 }
 

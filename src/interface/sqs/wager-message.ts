@@ -39,7 +39,11 @@ export function parseWagerMessage(body: string | undefined, consumerName: string
       inbox: {
         consumerName,
         messageId: envelope.messageId,
-        payloadHash: sha256OfCanonicalJson({ type: envelope.type, data: envelope.data }),
+        // The receipt compares the message as the domain sees it: 2.5 and
+        // 2.50 are the same amount, so the same message (MSG-01).
+        payloadHash: sha256OfCanonicalJson({ type: envelope.type, data: { ...envelope.data, money: command.money.toJSON() } }),
+        // Receipts written before that change hashed the raw envelope data.
+        legacyPayloadHash: sha256OfCanonicalJson({ type: envelope.type, data: envelope.data }),
       },
     },
   };

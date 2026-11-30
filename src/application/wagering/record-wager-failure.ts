@@ -1,6 +1,7 @@
 import { OutboxMessage } from "../../domain/messaging/outbox-message";
 import { WagerTransactionFailed } from "../../domain/wagering/events";
 import { FailureCode } from "../../domain/wagering/failure-code";
+import { WagerTransaction } from "../../domain/wagering/wager-transaction";
 import { Clock, IdGenerator, Logger, Metrics, UnitOfWork } from "../ports";
 import { computeWagerPayloadHash, eventContextFor, ExecutionContext, newWagerTransaction, WagerCommand } from "./wager-command";
 
@@ -28,43 +29,32 @@ export class RecordWagerFailureUseCase implements RecordWagerFailure {
   constructor(private readonly deps: RecordWagerFailureDeps) {}
 
   async execute(cmd: WagerCommand, code: FailureCode, ctx: ExecutionContext): Promise<boolean> {
+    const payloadHash = computeWagerPayloadHash(cmd);
+    let decided: WagerTransaction | undefined;
     try {
-      return await this.deps.uow.run(async (scope) => {
+      decided = await this.deps.uow.run(async (scope) => {
+        // The payload hash covers walletId, so a matching row is always on this wallet.
         const wallet = await scope.wallets.lockById(cmd.walletId);
-        if (!wallet) return false;
+        if (!wallet) return undefined;
+        if (await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey)) return undefined;
         const now = this.deps.clock.now();
 
-        if (await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey)) return false;
         let tx = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
         let isNew = false;
         if (tx) {
-          if (tx.isTerminal()) return false;
+          // Only the operation this row belongs to may be decided here (SOL-02):
+          // same key with another payload is someone else's transaction.
+          if (tx.isTerminal() || !tx.matchesPayload(payloadHash)) return undefined;
         } else {
-          if (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId)) return false;
-          tx = newWagerTransaction(cmd, {
-            id: this.deps.ids.next(),
-            payloadHash: computeWagerPayloadHash(cmd),
-            requestId: ctx.requestId,
-            createdAt: now,
-          });
+          if (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId)) return undefined;
+          tx = newWagerTransaction(cmd, { id: this.deps.ids.next(), payloadHash, requestId: ctx.requestId, createdAt: now });
           isNew = true;
         }
         tx.fail(code, now);
         if (isNew) await scope.transactions.insert(tx);
         else await scope.transactions.update(tx);
-        await scope.outbox.enqueue([
-          OutboxMessage.enqueue(
-            WagerTransactionFailed.from(tx, eventContextFor(ctx, this.deps.ids.next(), now)),
-          ),
-        ]);
-        this.deps.metrics.transactionDecided({ source: ctx.source, kind: cmd.kind, status: tx.status, failureCode: code });
-        this.deps.logger.warn("wager transaction marked FAILED", {
-          transactionId: tx.id,
-          walletId: tx.walletId,
-          providerId: tx.providerId,
-          failureCode: code,
-        });
-        return true;
+        await scope.outbox.enqueue([OutboxMessage.enqueue(WagerTransactionFailed.from(tx, eventContextFor(ctx, this.deps.ids.next(), now)))]);
+        return tx;
       });
     } catch (error) {
       this.deps.logger.error("could not record wager failure", {
@@ -74,5 +64,15 @@ export class RecordWagerFailureUseCase implements RecordWagerFailure {
       });
       return false;
     }
+    if (!decided) return false;
+    // Only now is FAILED committed: signal it (SOL-06).
+    this.deps.metrics.transactionDecided({ source: ctx.source, kind: cmd.kind, status: decided.status, failureCode: code });
+    this.deps.logger.warn("wager transaction marked FAILED", {
+      transactionId: decided.id,
+      walletId: decided.walletId,
+      providerId: decided.providerId,
+      failureCode: code,
+    });
+    return true;
   }
 }

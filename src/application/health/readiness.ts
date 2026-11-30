@@ -1,9 +1,10 @@
-import { HealthIndicator } from "../ports";
+import { HealthIndicator, Logger } from "../ports";
 
 export interface DependencyStatus {
   status: "up" | "down";
   latencyMs?: number;
-  error?: string;
+  /** Stable code only; the driver's message goes to the log, never to the public answer (A4-F05). */
+  error?: "unavailable" | "timeout";
 }
 
 export interface ReadinessReport {
@@ -18,6 +19,7 @@ export interface ReadinessReport {
 export class ReadinessCheck {
   constructor(
     private readonly indicators: readonly HealthIndicator[],
+    private readonly logger: Logger,
     private readonly timeoutMs = 2_000,
   ) {}
 
@@ -31,14 +33,22 @@ export class ReadinessCheck {
 
   private async probe(indicator: HealthIndicator): Promise<DependencyStatus> {
     const started = performance.now();
+    let timer: Timer | undefined;
+    const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), this.timeoutMs)));
     try {
-      await Promise.race([
-        indicator.check(),
-        Bun.sleep(this.timeoutMs).then(() => Promise.reject(new Error(`timed out after ${this.timeoutMs}ms`))),
-      ]);
+      if ((await Promise.race([indicator.check().then(() => "ok" as const), timeout])) === "timeout") {
+        this.logger.warn("readiness check timed out", { dependency: indicator.name, timeoutMs: this.timeoutMs });
+        return { status: "down", error: "timeout" };
+      }
       return { status: "up", latencyMs: Math.round(performance.now() - started) };
     } catch (error) {
-      return { status: "down", error: error instanceof Error ? error.message : String(error) };
+      this.logger.warn("readiness check failed", {
+        dependency: indicator.name,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { status: "down", error: "unavailable" };
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

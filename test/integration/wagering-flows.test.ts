@@ -354,6 +354,17 @@ describe("intake status (PENDING) and interrupted requests", () => {
     }
   });
 
+  test("SOL-02: FAILED is recorded only for the operation the stored row belongs to", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "30.00");
+    const { ctx, pending } = await interruptedAfterIntake(cmd);
+    // Same key, other payload: not this row's operation, so it must not decide it.
+    const other = { ...cmd, money: brl("31.00") };
+    expect(await h.app.recordWagerFailure.execute(other, FailureCode.ProcessingRetriesExhausted, ctx)).toBe(false);
+    expect((await h.app.queries.transaction(pending.id)).status).toBe(WagerTransactionStatus.Pending);
+    await submit(cmd);
+  });
+
   test("exhausted retries mark the PENDING transaction FAILED (not a second row)", async () => {
     const w = await openWallet(h.app, "100.00");
     const cmd = wager(w, "BET", "30.00");

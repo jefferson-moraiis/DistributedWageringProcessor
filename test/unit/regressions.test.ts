@@ -129,3 +129,42 @@ describe("SOL-07: a ledger entry cannot be changed through its Date", () => {
     expect(entry.createdAt.toISOString()).toBe(AT.toISOString());
   });
 });
+
+describe("A4-F03: money and payloads are dropped at any depth", () => {
+  test("nested objects and arrays are redacted too", async () => {
+    const { JsonLogger } = await import("../../src/infrastructure/observability/logger");
+    const lines: string[] = [];
+    new JsonLogger({}, "info", (l) => lines.push(l)).info("diagnostic", {
+      detail: { amount: "12.34", walletId: "w-1", deeper: { balance: "99.99", nested: { password: "x" } } },
+      items: [{ money: { amount: "1.00" }, id: "i-1" }],
+      kept: "yes",
+    });
+    const record = JSON.parse(lines[0]!);
+    expect(record).toMatchObject({ detail: { walletId: "w-1", deeper: { nested: {} } }, items: [{ id: "i-1" }], kept: "yes" });
+    expect(lines[0]).not.toContain("12.34");
+    expect(lines[0]).not.toContain("99.99");
+    expect(lines[0]).not.toContain('"amount"');
+    expect(lines[0]).not.toContain('"password"');
+  });
+});
+
+describe("A4-F05: readiness answers with stable states, details only in the log", () => {
+  test("a failing dependency is reported as down without its error text", async () => {
+    const { ReadinessCheck } = await import("../../src/application/health/readiness");
+    const logged: Record<string, unknown>[] = [];
+    const logger = { debug() {}, info() {}, error() {}, warn: (_: string, f?: Record<string, unknown>) => void logged.push(f ?? {}) };
+    const check = new ReadinessCheck(
+      [
+        { name: "postgres", check: async () => Promise.reject(new Error("password authentication failed for user app at 10.0.0.7")) },
+        { name: "sqs", check: async () => undefined },
+      ],
+      logger,
+    );
+    const report = await check.run();
+    expect(report.ready).toBe(false);
+    expect(report.checks.postgres).toEqual({ status: "down", error: "unavailable" });
+    expect(report.checks.sqs).toMatchObject({ status: "up" });
+    expect(JSON.stringify(report)).not.toContain("10.0.0.7");
+    expect(logged.some((f) => String(f.error).includes("password authentication failed"))).toBe(true);
+  });
+});

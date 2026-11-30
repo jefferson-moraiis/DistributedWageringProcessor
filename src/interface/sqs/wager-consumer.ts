@@ -44,6 +44,15 @@ export class SqsWagerConsumer implements BackgroundService {
   private loopPromise: Promise<void> | undefined;
   private abort: AbortController | undefined;
   private readonly gateway: SqsMessageGateway;
+  /** Messages whose handler is running right now. */
+  private active = 0;
+  /**
+   * Set when stop() gave up waiting. From then on no handler touches the
+   * broker: their messages are left to SQS (visible again after the
+   * visibility timeout, deduplicated by the inbox if the work committed),
+   * and resources can be closed without racing a late ack (SOL-03).
+   */
+  private abandoned = false;
 
   constructor(
     private readonly sqs: SQSClient,
@@ -63,6 +72,11 @@ export class SqsWagerConsumer implements BackgroundService {
     this.logger.info("sqs consumer started", { queue: this.options.queueUrl });
   }
 
+  /**
+   * Stops receiving, lets the messages in progress finish and gives the
+   * unstarted ones back. If the deadline passes first, the ones still running
+   * are abandoned explicitly (see `abandoned`) and reported in the log.
+   */
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
@@ -71,7 +85,10 @@ export class SqsWagerConsumer implements BackgroundService {
       this.loopPromise?.then(() => false),
       Bun.sleep(this.options.shutdownTimeoutMs).then(() => true),
     ]);
-    this.logger.info("sqs consumer stopped", { timedOut });
+    if (timedOut) this.abandoned = true;
+    const fields = { timedOut, abandoned: timedOut ? this.active : 0 };
+    if (timedOut) this.logger.warn("sqs consumer stopped", fields);
+    else this.logger.info("sqs consumer stopped", fields);
   }
 
   private async loop(): Promise<void> {
@@ -120,16 +137,29 @@ export class SqsWagerConsumer implements BackgroundService {
   private async handleGroup(group: Message[]): Promise<void> {
     for (let i = 0; i < group.length; i++) {
       if (!this.running) {
-        await this.gateway.release(group.slice(i));
+        if (!this.abandoned) await this.gateway.release(group.slice(i));
         return;
       }
-      const done = await this.handleOne(group[i]!);
+      this.active += 1;
+      let done: boolean;
+      try {
+        done = await this.handleOne(group[i]!);
+      } finally {
+        this.active -= 1;
+      }
       if (!done) {
         // Keep per-wallet order: the rest of the group waits behind the failed one.
-        await this.gateway.release(group.slice(i + 1));
+        if (!this.abandoned) await this.gateway.release(group.slice(i + 1));
         return;
       }
     }
+  }
+
+  /** After an abandoned stop, the message is left to SQS instead of being acked or moved late. */
+  private leftToBroker(): boolean {
+    if (!this.abandoned) return false;
+    this.logger.warn("stop deadline passed; message left to SQS (redelivered, deduplicated by the inbox)");
+    return true;
   }
 
   /** Returns true when the message left the queue (acked or dead-lettered). */
@@ -140,6 +170,7 @@ export class SqsWagerConsumer implements BackgroundService {
       try {
         parsed = parseWagerMessage(message.Body, this.options.consumerName);
       } catch (error) {
+        if (this.leftToBroker()) return false;
         return this.gateway.deadLetter(message, "INVALID_MESSAGE", error);
       }
       const { command, ctx } = parsed;
@@ -155,10 +186,12 @@ export class SqsWagerConsumer implements BackgroundService {
         const outcome = await this.submit.execute(command, ctx);
         // --- the SQL transaction is committed at this point ---
         LogContext.assign({ transactionId: outcome.result.transactionId });
+        if (this.leftToBroker()) return false;
         await this.gateway.ack(message);
         this.metrics.messageConsumed("acked");
         return true;
       } catch (error) {
+        if (this.leftToBroker()) return false;
         const disposition = classifyFailure(error, receiveCount, this.options);
         if (disposition.type === "retry") {
           await this.gateway.retryLater(message, disposition.delaySeconds, disposition.reason, error);

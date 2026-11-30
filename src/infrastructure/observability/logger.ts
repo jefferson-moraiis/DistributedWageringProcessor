@@ -51,15 +51,25 @@ const REDACTED_KEYS = new Set([
   "secret",
 ]);
 
-function sanitize(fields: Fields | undefined): Fields {
+const MAX_DEPTH = 4;
+
+/** Drops redacted keys at every depth (A4-F03); deeper structures are cut, not dumped. */
+function clean(value: unknown, depth: number): unknown {
+  if (value instanceof Error) return { name: value.name, message: value.message };
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value !== "object" || value === null) return value;
+  if (depth >= MAX_DEPTH) return "[truncated]";
+  if (Array.isArray(value)) return value.map((v) => clean(v, depth + 1));
   const out: Fields = {};
-  if (!fields) return out;
-  for (const [key, value] of Object.entries(fields)) {
-    if (value === undefined || value === null) continue;
-    if (REDACTED_KEYS.has(key)) continue;
-    out[key] = value instanceof Error ? { name: value.name, message: value.message } : value;
+  for (const [key, v] of Object.entries(value)) {
+    if (v === undefined || v === null || REDACTED_KEYS.has(key)) continue;
+    out[key] = clean(v, depth + 1);
   }
   return out;
+}
+
+function sanitize(fields: Fields | undefined): Fields {
+  return fields ? (clean(fields, 0) as Fields) : {};
 }
 
 export class JsonLogger implements Logger, LoggerService {

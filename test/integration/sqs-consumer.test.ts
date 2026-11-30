@@ -138,6 +138,73 @@ describe("SQS consumer", () => {
     ]);
   });
 
+  test("MSG-01: the same message resent with an equivalent amount (2.5 / 2.50) is a duplicate, not a DLQ case", async () => {
+    const q = await isolatedQueues("msg-01");
+    const w = await openWallet(h.app, "10.00");
+    const messageId = `msg-${uuid()}`;
+    const data = betData(w, "2.5");
+    running(consumerFor(q));
+    await sendWagerMessage(sqs, q.urls.wager, { messageId, walletId: w.id, data, deduplicationId: `${messageId}-a` });
+    await waitFor(queueEmpty(q.urls.wager), 15_000, "first acked");
+    await sendWagerMessage(sqs, q.urls.wager, {
+      messageId,
+      walletId: w.id,
+      data: { ...data, money: { amount: "2.50", currency: "BRL" } },
+      deduplicationId: `${messageId}-b`,
+    });
+    await waitFor(queueEmpty(q.urls.wager), 15_000, "second acked");
+    expect(await drain(sqs, q.urls.dlq, 1)).toHaveLength(0);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "7.50", debits: 1 });
+  });
+
+  test("SOL-03: a stop that hits its deadline says so, and leaves the message to SQS instead of acking late", async () => {
+    const q = await isolatedQueues("stop-deadline");
+    const w = await openWallet(h.app, "10.00");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inside = new Promise<void>((r) => (entered = r));
+    const blocking = {
+      execute: async (cmd: Parameters<SubmitWagerTransactionUseCase["execute"]>[0], ctx: Parameters<SubmitWagerTransactionUseCase["execute"]>[1]) => {
+        entered();
+        await gate;
+        return h.app.submitWager.execute(cmd, ctx);
+      },
+    };
+    const lines: string[] = [];
+    const consumer = new SqsWagerConsumer(sqs, blocking, h.app.recordWagerFailure, h.metrics, new JsonLogger({}, "info", (l) => lines.push(l)), {
+      queueUrl: q.urls.wager,
+      dlqUrl: q.urls.dlq,
+      consumerName: `consumer-${uuid()}`,
+      waitTimeSeconds: 1,
+      visibilityTimeoutSeconds: 5,
+      batchSize: 10,
+      maxAttempts: MAX_ATTEMPTS,
+      retryBaseSeconds: 1,
+      retryMaxSeconds: 2,
+      shutdownTimeoutMs: 300,
+    });
+    consumer.start();
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data: betData(w, "1.00") });
+    await inside;
+    const started = performance.now();
+    await consumer.stop();
+    expect(performance.now() - started).toBeLessThan(2_000);
+    const stopped = lines.map((l) => JSON.parse(l) as Record<string, unknown>).find((r) => r.msg === "sqs consumer stopped");
+    expect(stopped).toMatchObject({ timedOut: true, abandoned: 1 });
+
+    // The handler finishes after the deadline: it commits, but does not touch the broker any more.
+    release();
+    await waitFor(async () => (await walletSnapshot(h.ds, w.id)).debits === 1, 10_000, "late commit");
+    await Bun.sleep(300);
+    const counts = await approximateCounts(sqs, q.urls.wager);
+    expect(counts.visible + counts.inFlight).toBe(1);
+    // A new consumer gets the redelivery, which the inbox absorbs: still one debit.
+    running(consumerFor(q));
+    await waitFor(queueEmpty(q.urls.wager), 20_000, "redelivery acked");
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "9.00", debits: 1 });
+  });
+
   test("redelivery of the same message is absorbed by the inbox (one debit)", async () => {
     const q = await isolatedQueues("redelivery");
     const w = await openWallet(h.app, "100.00");

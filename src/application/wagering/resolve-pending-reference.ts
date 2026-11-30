@@ -1,5 +1,5 @@
 import { ReferenceRetryPolicy } from "../../domain/wagering/reference-retry-policy";
-import { WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
+import { WagerTransaction, WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
 import { Clock, Logger, Metrics, UnitOfWork } from "../ports";
 import { retryOnConcurrencyConflict } from "../retry";
 import { WagerDecider } from "./wager-decider";
@@ -29,25 +29,34 @@ export class ResolvePendingReferenceUseCase implements ResolvePendingReference {
 
   /** `requestId`: the request that originally brought the transaction in, so its trace continues here. */
   async execute(transactionId: string, requestId: string): Promise<ResolutionResult> {
-    const result = await retryOnConcurrencyConflict(() => this.attempt(transactionId, requestId), {
+    const attempt = await retryOnConcurrencyConflict(() => this.attempt(transactionId, requestId), {
       operation: "resolve_pending_reference",
       maxAttempts: 3,
       metrics: this.deps.metrics,
     });
-    if (result !== "skipped") {
-      this.deps.metrics.pendingReference(result);
-    }
-    return result;
+    if (attempt.result === "skipped") return "skipped";
+    // After the commit (SOL-06): a rolled-back attempt never shows up as a decision.
+    const tx = attempt.tx!;
+    this.deps.metrics.pendingReference(attempt.result);
+    this.deps.logger.info("pending reference re-evaluated", {
+      transactionId: tx.id,
+      walletId: tx.walletId,
+      providerId: tx.providerId,
+      result: attempt.result,
+      failureCode: tx.failureCode,
+      attempts: tx.referenceAttempts,
+    });
+    return attempt.result;
   }
 
-  private attempt(transactionId: string, requestId: string): Promise<ResolutionResult> {
+  private attempt(transactionId: string, requestId: string): Promise<{ result: ResolutionResult; tx?: WagerTransaction }> {
     return this.deps.uow.run(async (scope) => {
       const peek = await scope.transactions.findById(transactionId);
-      if (!peek || peek.status !== WagerTransactionStatus.PendingReference) return "skipped";
+      if (!peek || peek.status !== WagerTransactionStatus.PendingReference) return { result: "skipped" };
 
       const wallet = await scope.wallets.lockById(peek.walletId);
       const tx = await scope.transactions.lockById(transactionId);
-      if (!wallet || !tx || tx.status !== WagerTransactionStatus.PendingReference) return "skipped";
+      if (!wallet || !tx || tx.status !== WagerTransactionStatus.PendingReference) return { result: "skipped" };
 
       const now = this.deps.clock.now();
       const outcome = await this.deps.decider.decide(scope, {
@@ -58,18 +67,9 @@ export class ResolvePendingReferenceUseCase implements ResolvePendingReference {
         ctx: { source: "worker", requestId, correlationId: requestId, causationId: tx.id },
         at: now,
       });
-
       const result: ResolutionResult =
         outcome.type === "processed" ? "resolved" : outcome.type === "rejected" ? "rejected" : "rescheduled";
-      this.deps.logger.info("pending reference re-evaluated", {
-        transactionId: tx.id,
-        walletId: tx.walletId,
-        providerId: tx.providerId,
-        result,
-        failureCode: tx.failureCode,
-        attempts: tx.referenceAttempts,
-      });
-      return result;
+      return { result, tx };
     });
   }
 }

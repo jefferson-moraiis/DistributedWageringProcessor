@@ -37,7 +37,15 @@ export interface ExecutionContext {
   correlationId: string;
   causationId?: string | undefined;
   /** Present for queue deliveries: dedup record written in the same SQL transaction. */
-  inbox?: { consumerName: string; messageId: string; payloadHash: string } | undefined;
+  inbox?:
+    | {
+        consumerName: string;
+        messageId: string;
+        payloadHash: string;
+        /** Hash under the earlier receipt format, still accepted for receipts already stored. */
+        legacyPayloadHash?: string | undefined;
+      }
+    | undefined;
 }
 
 export interface WagerResult {

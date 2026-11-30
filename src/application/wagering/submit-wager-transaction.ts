@@ -44,8 +44,9 @@ type InboxContext = NonNullable<ExecutionContext["inbox"]>;
 /**
  * Single entry point for BET / WIN / LOSS / REFUND / ROLLBACK.
  *
- * Step 1, intake (own commit): the transaction is stored as PENDING, so an
- * interrupted request is never invisible.
+ * Step 1, intake (own commit, HTTP only): the transaction is stored as
+ * PENDING, so an interrupted request is never invisible. Queue deliveries
+ * skip it: the message is their durable record until it is acked.
  *
  * Step 2, settlement (one SQL transaction per attempt):
  *   1. inbox insert (queue only)       -> duplicate delivery stops here
@@ -69,7 +70,12 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
     const started = performance.now();
     const payloadHash = computeWagerPayloadHash(cmd);
     try {
-      await this.deps.intake.register(cmd, payloadHash, ctx);
+      // HTTP has no durable record of the request but this one. A queue
+      // delivery does — the message itself, until it is acked — so it skips
+      // the separate intake and creates its row in the settlement, together
+      // with its inbox receipt: nothing becomes recoverable without being
+      // accepted by the receipt (SOL-01). The redelivery is its recovery.
+      if (!ctx.inbox) await this.deps.intake.register(cmd, payloadHash, ctx);
       const attempt = await retryOnConcurrencyConflict(() => this.settle(cmd, payloadHash, ctx), {
         operation: "submit_wager_transaction",
         maxAttempts: 5,
@@ -189,7 +195,11 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
   /** Inbox hit: the effects of this exact message are already committed. */
   private async duplicateDelivery(scope: TransactionScope, cmd: WagerCommand, inbox: InboxContext): Promise<ObservedAttempt> {
     const recorded = await scope.inbox.find(inbox.consumerName, inbox.messageId);
-    if (recorded && !recorded.matchesPayload(inbox.payloadHash)) {
+    const sameMessage =
+      !recorded ||
+      recorded.matchesPayload(inbox.payloadHash) ||
+      (inbox.legacyPayloadHash !== undefined && recorded.matchesPayload(inbox.legacyPayloadHash));
+    if (!sameMessage) {
       throw new InboxPayloadConflictError(inbox.messageId);
     }
     const stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
