@@ -64,6 +64,7 @@ export const transactionToRecord = (t: WagerTransaction): WagerTransactionRecord
   createdAt: t.createdAt,
   updatedAt: t.updatedAt,
   processedAt: t.processedAt ?? null,
+  requestId: t.requestId ?? null,
 });
 
 export const recordToTransaction = (r: WagerTransactionRecord): WagerTransaction =>
@@ -92,6 +93,7 @@ export const recordToTransaction = (r: WagerTransactionRecord): WagerTransaction
     referenceAttempts: r.referenceAttempts,
     nextReferenceAttemptAt: r.nextReferenceAttemptAt ?? undefined,
     updatedAt: r.updatedAt,
+    requestId: r.requestId ?? undefined,
   });
 
 export const ledgerToRecord = (e: WalletLedgerEntry): LedgerEntryRecord => ({

@@ -96,6 +96,65 @@ const drained = (url: string) => async () => {
 };
 
 describe("failure recovery", () => {
+  test("instance killed right after intake: the transaction stays PENDING, is visible, and is finished once", async () => {
+    const q = await queuesFor("crash-intake");
+    const w = await openWallet(h.app, "100.00");
+    const crashing = await instance("crash-after-intake", {
+      ...q.env,
+      FAULT_INJECTION: "crash-after-intake",
+      ENABLE_SQS_CONSUMER: "false",
+      ENABLE_OUTBOX_PUBLISHER: "false",
+      ENABLE_PENDING_REFERENCE_WORKER: "false",
+      ENABLE_STALLED_TRANSACTION_WORKER: "false",
+    });
+    const requestId = `req-${newId()}`;
+    const externalTransactionId = `ext-${newId()}`;
+    const body = {
+      providerId: "provider-a",
+      roundId: "round-1",
+      gameId: "fortune-chimp",
+      externalTransactionId,
+      playerId: w.playerId,
+      walletId: w.id,
+      kind: "BET",
+      money: { amount: "30.00", currency: "BRL" },
+    };
+    const headers = { "Idempotency-Key": `provider-a:${externalTransactionId}`, "X-Request-Id": requestId };
+    // The process dies mid-request: the client sees the connection drop, not an answer.
+    const lost = await new Api([crashing.url]).request("POST", "/wagering/transactions", body, headers).catch((e: unknown) => e);
+    expect(lost).toBeInstanceOf(Error);
+    expect(await crashing.exited).not.toBe(0);
+
+    const rowFor = async () =>
+      (await ds.query(`SELECT id, status, request_id FROM wager_transactions WHERE idempotency_key = $1`, [headers["Idempotency-Key"]]))[0] as
+        | { id: string; status: string; request_id: string }
+        | undefined;
+    expect(await rowFor()).toMatchObject({ status: "PENDING", request_id: requestId });
+    expect(await walletSnapshot(ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
+
+    const healthy = await instance("stalled-recovery", {
+      ...q.env,
+      ENABLE_SQS_CONSUMER: "false",
+      STALLED_TRANSACTION_AFTER_MS: "500",
+      STALLED_TRANSACTION_POLL_INTERVAL_MS: "200",
+    });
+    await waitFor(async () => (await rowFor())?.status === "PROCESSED", 20_000, "stalled transaction recovered");
+    expect(await walletSnapshot(ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
+    expect(await healthy.metric("wagering_stalled_transactions_recovered_total")).toBeGreaterThanOrEqual(1);
+
+    // The provider's retry after the timeout is a plain replay.
+    const retry = await new Api([healthy.url]).request("POST", "/wagering/transactions", body, headers);
+    expect(retry.status).toBe(200);
+    expect(retry.body).toMatchObject({ status: "PROCESSED", idempotentReplay: true, transactionId: (await rowFor())!.id });
+    expect(await walletSnapshot(ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
+
+    // The recovery is logged under the original request.
+    await Bun.sleep(200);
+    const logs = readFileSync(healthy.logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(logs.some((r) => r.msg === "stalled transaction recovered" && r.requestId === requestId)).toBe(true);
+    await assertGlobalLedgerInvariant(ds);
+  });
+
   test("worker killed after commit and before ack: redelivery is deduplicated, one debit", async () => {
     const q = await queuesFor("crash-ack");
     const w = await openWallet(h.app, "100.00");

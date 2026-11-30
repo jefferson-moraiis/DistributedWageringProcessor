@@ -1,9 +1,8 @@
 import { OutboxMessage } from "../../domain/messaging/outbox-message";
 import { WagerTransactionFailed } from "../../domain/wagering/events";
 import { FailureCode } from "../../domain/wagering/failure-code";
-import { WagerTransaction } from "../../domain/wagering/wager-transaction";
 import { Clock, IdGenerator, Logger, Metrics, UnitOfWork } from "../ports";
-import { computeWagerPayloadHash, ExecutionContext, WagerCommand } from "./wager-command";
+import { computeWagerPayloadHash, eventContextFor, ExecutionContext, newWagerTransaction, WagerCommand } from "./wager-command";
 
 export interface RecordWagerFailureDeps {
   uow: UnitOfWork;
@@ -14,13 +13,18 @@ export interface RecordWagerFailureDeps {
 }
 
 /**
- * Marks a transaction FAILED after its message exhausted the retry budget,
+ * Marks a transaction FAILED after its message exhausted the retry budget
+ * (including one left PENDING at intake),
  * so the outcome is auditable and a later replay of the same key answers
  * FAILED instead of trying again. Best effort: if the database is the thing
  * that is down, there is nothing to write and the message still goes to the
  * DLQ, where it remains the audit trail.
  */
-export class RecordWagerFailureUseCase {
+export interface RecordWagerFailure {
+  execute(cmd: WagerCommand, code: FailureCode, ctx: ExecutionContext): Promise<boolean>;
+}
+
+export class RecordWagerFailureUseCase implements RecordWagerFailure {
   constructor(private readonly deps: RecordWagerFailureDeps) {}
 
   async execute(cmd: WagerCommand, code: FailureCode, ctx: ExecutionContext): Promise<boolean> {
@@ -36,19 +40,10 @@ export class RecordWagerFailureUseCase {
           if (tx.isTerminal()) return false;
         } else {
           if (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId)) return false;
-          tx = WagerTransaction.create({
+          tx = newWagerTransaction(cmd, {
             id: this.deps.ids.next(),
-            providerId: cmd.providerId,
-            externalTransactionId: cmd.externalTransactionId,
-            idempotencyKey: cmd.idempotencyKey,
             payloadHash: computeWagerPayloadHash(cmd),
-            walletId: cmd.walletId,
-            playerId: cmd.playerId,
-            roundId: cmd.roundId,
-            gameId: cmd.gameId,
-            kind: cmd.kind,
-            money: cmd.money,
-            referenceExternalTransactionId: cmd.referenceExternalTransactionId,
+            requestId: ctx.requestId,
             createdAt: now,
           });
           isNew = true;
@@ -58,12 +53,7 @@ export class RecordWagerFailureUseCase {
         else await scope.transactions.update(tx);
         await scope.outbox.enqueue([
           OutboxMessage.enqueue(
-            WagerTransactionFailed.from(tx, {
-              eventId: this.deps.ids.next(),
-              correlationId: ctx.correlationId,
-              causationId: ctx.causationId,
-              occurredAt: now,
-            }),
+            WagerTransactionFailed.from(tx, eventContextFor(ctx, this.deps.ids.next(), now)),
           ),
         ]);
         this.deps.metrics.transactionDecided({ source: ctx.source, kind: cmd.kind, status: tx.status, failureCode: code });

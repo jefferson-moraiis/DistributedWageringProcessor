@@ -1,27 +1,14 @@
 import { z } from "zod";
-import { ValidationError, ValidationIssue } from "../application/errors";
-import { WagerCommand } from "../application/wagering/wager-command";
-import { Money } from "../domain/money/money";
-import { DomainError } from "../domain/shared/domain-error";
+import { ValidationError } from "../../application/errors";
+import { WagerCommand } from "../../application/wagering/wager-command";
+import { DomainError } from "../../domain/shared/domain-error";
 import {
   EXTERNAL_KINDS,
   ExternalWagerKind,
   WagerTransaction,
   WagerTransactionKind,
-} from "../domain/wagering/wager-transaction";
-
-/** Printable ASCII, no spaces. */
-const token = (max: number) =>
-  z
-    .string()
-    .min(1)
-    .max(max)
-    .regex(/^[\x21-\x7E]+$/, "must be printable ASCII without spaces");
-
-export const moneyContract = z.strictObject({
-  amount: z.string(),
-  currency: z.string(),
-});
+} from "../../domain/wagering/wager-transaction";
+import { moneyContract, parse, parseMoney, token } from "./validation";
 
 const wagerFields = {
   providerId: token(64),
@@ -41,41 +28,14 @@ export const wagerMessageContract = z.object({
   messageId: token(256),
   type: z.literal("WagerTransactionRequested"),
   occurredAt: z.iso.datetime(),
+  /** Optional: the producer's own request id, kept end to end. Defaults to messageId. */
+  requestId: token(128).optional(),
   correlationId: token(128).optional(),
   data: z.strictObject({ ...wagerFields, idempotencyKey: token(255) }),
 });
 export type WagerMessage = z.infer<typeof wagerMessageContract>;
 
-export const createWalletContract = z.strictObject({
-  playerId: z.uuid(),
-  initialBalance: moneyContract,
-});
-
-export const uuidParam = z.uuid();
 export const idempotencyKeyContract = token(255);
-
-export function issuesOf(error: z.ZodError): ValidationIssue[] {
-  return error.issues.map((i) => ({ path: i.path.join(".") || "(root)", message: i.message }));
-}
-
-export function parse<T>(schema: z.ZodType<T>, input: unknown, what = "payload"): T {
-  const result = schema.safeParse(input);
-  if (!result.success) {
-    throw new ValidationError(`invalid ${what}`, issuesOf(result.error));
-  }
-  return result.data;
-}
-
-export function parseMoney(input: z.infer<typeof moneyContract>, path: string): Money {
-  try {
-    return Money.from(input);
-  } catch (error) {
-    if (error instanceof DomainError) {
-      throw new ValidationError("invalid money", [{ path, message: error.message }], "INVALID_MONEY");
-    }
-    throw error;
-  }
-}
 
 /**
  * Turns a raw wager body (HTTP) or message `data` (SQS) into a WagerCommand.
@@ -96,7 +56,6 @@ export function parseWagerCommand(input: unknown, idempotencyKey: string | undef
   if (!(EXTERNAL_KINDS as readonly string[]).includes(body.kind)) {
     throw new ValidationError("invalid kind", [{ path: "kind", message: `expected one of ${EXTERNAL_KINDS.join(", ")}` }]);
   }
-  const money = parseMoney(body.money, "money");
   const command: WagerCommand = {
     idempotencyKey: key,
     providerId: body.providerId,
@@ -106,7 +65,7 @@ export function parseWagerCommand(input: unknown, idempotencyKey: string | undef
     roundId: body.roundId,
     gameId: body.gameId,
     kind: body.kind as ExternalWagerKind,
-    money,
+    money: parseMoney(body.money, "money"),
     referenceExternalTransactionId: body.referenceExternalTransactionId,
   };
 

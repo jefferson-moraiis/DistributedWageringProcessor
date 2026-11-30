@@ -19,7 +19,11 @@ export interface ReconciliationReport {
  * balance. Divergences are never corrected here: they are logged at error
  * level, counted in a metric and reported in the response.
  */
-export class ReconcileWalletUseCase {
+export interface ReconcileWallet {
+  execute(walletId: string): Promise<ReconciliationReport>;
+}
+
+export class ReconcileWalletUseCase implements ReconcileWallet {
   constructor(
     private readonly reader: ReconciliationReader,
     private readonly metrics: Metrics,

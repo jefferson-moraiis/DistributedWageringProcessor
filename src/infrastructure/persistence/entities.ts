@@ -41,6 +41,7 @@ export interface WagerTransactionRecord {
   createdAt: Date;
   updatedAt: Date;
   processedAt: Date | null;
+  requestId: string | null;
 }
 
 export interface LedgerEntryRecord {
@@ -128,6 +129,7 @@ export const WagerTransactionSchema = new EntitySchema<WagerTransactionRecord>({
     createdAt: { name: "created_at", ...tstz },
     updatedAt: { name: "updated_at", ...tstz },
     processedAt: { name: "processed_at", ...tstz, nullable: true },
+    requestId: { name: "request_id", type: "varchar", length: 128, nullable: true },
   },
 });
 

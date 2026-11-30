@@ -131,6 +131,50 @@ describe("HTTP status contract", () => {
   });
 });
 
+describe("request tracking (X-Request-Id)", () => {
+  const submitWithHeaders = (w: { id: string; playerId: string }, headers: Record<string, string>) =>
+    api.request(
+      "POST",
+      "/wagering/transactions",
+      { providerId: "provider-a", roundId: "r", gameId: "g", ...bet(w, "1.00") },
+      { "Idempotency-Key": `provider-a:req-${newId()}`, ...headers },
+    );
+
+  test("a valid X-Request-Id is kept, echoed and stored; the transaction is findable by it", async () => {
+    const w = await api.createWallet("10.00");
+    const requestId = `req-${newId()}`;
+    const res = await submitWithHeaders(w, { "X-Request-Id": requestId });
+    expect(res.status).toBe(201);
+    expect(res.headers.get("x-request-id")).toBe(requestId);
+    expect(res.headers.get("x-correlation-id")).toBe(requestId);
+
+    const found = await api.request<{ items: { transactionId: string; status: string; requestId: string }[] }>(
+      "GET",
+      `/wagering/transactions?requestId=${requestId}`,
+    );
+    expect(found.status).toBe(200);
+    expect(found.body.items).toEqual([expect.objectContaining({ transactionId: res.body.transactionId, status: "PROCESSED", requestId })]);
+    const byId = await api.request("GET", `/wagering/transactions/${res.body.transactionId}`);
+    expect(byId.body).toMatchObject({ requestId });
+  });
+
+  test("absent or invalid X-Request-Id is replaced by a generated one; error bodies carry it", async () => {
+    const w = await api.createWallet("10.00");
+    const generated = await submitWithHeaders(w, {});
+    expect(generated.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
+    const invalid = await submitWithHeaders(w, { "X-Request-Id": "has spaces in it" });
+    expect(invalid.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
+
+    const bad = await api.request("POST", "/wallets", { playerId: "nope" }, { "X-Request-Id": "req-for-support-ticket" });
+    expect(bad.status).toBe(400);
+    expect(bad.body).toMatchObject({ requestId: "req-for-support-ticket", correlationId: "req-for-support-ticket" });
+
+    expect((await api.request("GET", "/wagering/transactions")).status).toBe(400);
+    const none = await api.request<{ items: unknown[] }>("GET", `/wagering/transactions?requestId=never-seen-${newId()}`);
+    expect(none.body.items).toEqual([]);
+  });
+});
+
 describe("operations", () => {
   test("health checks are open and separate", async () => {
     const live = await api.request("GET", "/health/live");
@@ -168,20 +212,23 @@ describe("operations", () => {
     expect(await instance.metric("wagering_duplicates_total", { layer: "idempotency_key" })).toBeGreaterThanOrEqual(1);
   });
 
-  test("logs are JSON with correlation ids and carry no monetary values", async () => {
+  test("logs are JSON with request and correlation ids and carry no monetary values", async () => {
     const correlationId = `corr-${newId()}`;
+    const requestId = `req-${newId()}`;
     const w = await api.createWallet("77.77");
     await api.request(
       "POST",
       "/wagering/transactions",
       { providerId: "provider-a", roundId: "r", gameId: "g", ...bet(w, "12.34", { externalTransactionId: `log-${newId()}` }) },
-      { "Idempotency-Key": `provider-a:log-check-${newId()}`, "X-Correlation-Id": correlationId },
+      { "Idempotency-Key": `provider-a:log-check-${newId()}`, "X-Correlation-Id": correlationId, "X-Request-Id": requestId },
     );
     await Bun.sleep(200);
     const lines = readFileSync(instance.logFile, "utf8").trim().split("\n");
     const records = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
-    const mine = records.filter((r) => r.correlationId === correlationId);
-    expect(mine.length).toBeGreaterThan(0);
+    const mine = records.filter((r) => r.requestId === requestId);
+    // The decision and the access log line, both joined by the requestId.
+    expect(mine.map((r) => r.msg)).toEqual(expect.arrayContaining(["wager transaction decided", "http request"]));
+    expect(mine.every((r) => r.correlationId === correlationId)).toBe(true);
     expect(mine.some((r) => r.walletId === w.id && r.providerId === "provider-a" && r.transactionId)).toBe(true);
     const raw = lines.join("\n");
     // As JSON string values (timestamps like "12:00:12.345Z" would match a bare substring).

@@ -1,6 +1,4 @@
-import { Catch, HttpException } from "@nestjs/common";
-import type { ArgumentsHost, ExceptionFilter } from "@nestjs/common";
-import type { Request, Response } from "express";
+import { HttpException } from "@nestjs/common";
 import {
   ApplicationError,
   ConcurrencyConflictError,
@@ -12,11 +10,8 @@ import {
   TransientInfrastructureError,
   ValidationError,
   WalletAlreadyExistsError,
-} from "../../application/errors";
-import type { Logger } from "../../application/ports";
-import { WagerResult } from "../../application/wagering/wager-command";
-import { DomainError } from "../../domain/shared/domain-error";
-import { WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
+} from "../../../application/errors";
+import { DomainError } from "../../../domain/shared/domain-error";
 
 /*
  * HTTP status contract (same meaning on every endpoint):
@@ -35,23 +30,11 @@ import { WagerTransactionStatus } from "../../domain/wagering/wager-transaction"
 
 export interface ErrorBody {
   error: { code: string; message: string; retryable: boolean; details?: unknown };
+  requestId?: string | undefined;
   correlationId?: string | undefined;
 }
 
-export function statusForWagerResult(result: WagerResult): number {
-  switch (result.status) {
-    case WagerTransactionStatus.Processed:
-      return result.idempotentReplay ? 200 : 201;
-    case WagerTransactionStatus.PendingReference:
-    case WagerTransactionStatus.Pending:
-      return 202;
-    case WagerTransactionStatus.Rejected:
-      return 422;
-    case WagerTransactionStatus.Failed:
-      return 500;
-  }
-}
-
+/** Error -> HTTP status + body. One table for every endpoint, so the same error always means the same status. */
 export function mapError(error: unknown): { status: number; body: ErrorBody; retryAfter?: number } {
   const body = (code: string, message: string, retryable: boolean, details?: unknown): ErrorBody => ({
     error: details === undefined ? { code, message, retryable } : { code, message, retryable, details },
@@ -93,26 +76,4 @@ export function mapError(error: unknown): { status: number; body: ErrorBody; ret
     return { status, body: body(code, error.message, status >= 500) };
   }
   return { status: 500, body: body("INTERNAL_ERROR", "unexpected error", false) };
-}
-
-@Catch()
-export class HttpErrorFilter implements ExceptionFilter {
-  constructor(private readonly logger: Logger) {}
-
-  catch(exception: unknown, host: ArgumentsHost): void {
-    const ctx = host.switchToHttp();
-    const res = ctx.getResponse<Response>();
-    const req = ctx.getRequest<Request & { correlationId?: string }>();
-    const { status, body, retryAfter } = mapError(exception);
-    body.correlationId = req.correlationId;
-    if (status >= 500) {
-      this.logger.error("request failed", {
-        status,
-        errorCode: body.error.code,
-        error: exception instanceof Error ? exception.message : String(exception),
-      });
-    }
-    if (retryAfter) res.setHeader("Retry-After", String(retryAfter));
-    res.status(status).json(body);
-  }
 }

@@ -61,6 +61,8 @@ export interface WagerMessageInput {
   /** Defaults to messageId; override to send the same message twice through FIFO dedup. */
   deduplicationId?: string;
   groupId?: string;
+  /** Optional producer request id (the consumer falls back to messageId). */
+  requestId?: string;
 }
 
 export async function sendWagerMessage(sqs: SQSClient, queueUrl: string, input: WagerMessageInput): Promise<void> {
@@ -73,6 +75,7 @@ export async function sendWagerMessage(sqs: SQSClient, queueUrl: string, input: 
         messageId: input.messageId,
         type: "WagerTransactionRequested",
         occurredAt: new Date().toISOString(),
+        ...(input.requestId ? { requestId: input.requestId } : {}),
         data: input.data,
       }),
     }),

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Client } from "pg";
+import { computeWagerPayloadHash } from "../../src/application/wagering/wager-command";
 import { TEST_ENV } from "../support/env";
 import { Harness, httpCtx, openWallet, startHarness, uuid, wager, WalletHandle } from "../support/harness";
 
@@ -121,6 +122,16 @@ describe("wager transactions", () => {
     await expectRefused(`UPDATE wager_transactions SET status = 'REJECTED', failure_code = 'X', processed_at = NULL WHERE id = '${betId}'`, "23001");
     await expectRefused(`UPDATE wager_transactions SET updated_at = now() WHERE id = '${betId}'`, "23001");
     await expectRefused(`DELETE FROM wager_transactions WHERE id = '${betId}'`, "23001");
+  });
+
+  test("a PENDING transaction may be applied, but its requestId and payload never change", async () => {
+    const cmd = wager(wallet, "BET", "1.00");
+    expect(await h.app.intake.register(cmd, computeWagerPayloadHash(cmd), httpCtx())).toBe("registered");
+    const [{ id }] = await pg.query(`SELECT id FROM wager_transactions WHERE idempotency_key = $1`, [cmd.idempotencyKey]).then((r) => r.rows);
+    await expectRefused(`UPDATE wager_transactions SET request_id = 'forged' WHERE id = '${id}'`, "23001");
+    await expectRefused(`UPDATE wager_transactions SET amount = 999 WHERE id = '${id}'`, "23001");
+    // Leave it applied, so the global invariant of other suites sees a clean row.
+    await h.app.submitWager.execute(cmd, httpCtx());
   });
 
   test("idempotency key and (providerId, externalTransactionId) are unique", async () => {

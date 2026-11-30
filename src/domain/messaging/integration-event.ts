@@ -1,6 +1,8 @@
 export interface IntegrationEventProps<T> {
   eventId: string;
   aggregateId: string;
+  /** End-to-end id of the request that caused the event. */
+  requestId?: string | undefined;
   correlationId: string;
   causationId?: string | undefined;
   occurredAt: Date;
@@ -10,6 +12,7 @@ export interface IntegrationEventProps<T> {
 /** Per-event metadata supplied by the application layer. */
 export interface EventContext {
   eventId: string;
+  requestId?: string | undefined;
   correlationId: string;
   causationId?: string | undefined;
   occurredAt: Date;
@@ -19,6 +22,7 @@ export interface IntegrationEventEnvelope<T> {
   eventId: string;
   eventType: string;
   aggregateId: string;
+  requestId?: string;
   correlationId: string;
   causationId?: string;
   occurredAt: string;
@@ -38,6 +42,7 @@ export abstract class IntegrationEvent<T> {
 
   readonly eventId: string;
   readonly aggregateId: string;
+  readonly requestId?: string | undefined;
   readonly correlationId: string;
   readonly causationId?: string | undefined;
   readonly occurredAt: Date;
@@ -46,6 +51,7 @@ export abstract class IntegrationEvent<T> {
   protected constructor(props: IntegrationEventProps<T>) {
     this.eventId = props.eventId;
     this.aggregateId = props.aggregateId;
+    this.requestId = props.requestId;
     this.correlationId = props.correlationId;
     this.causationId = props.causationId;
     this.occurredAt = props.occurredAt;
@@ -58,6 +64,7 @@ export abstract class IntegrationEvent<T> {
       eventId: this.eventId,
       eventType: this.eventType,
       aggregateId: this.aggregateId,
+      ...(this.requestId ? { requestId: this.requestId } : {}),
       correlationId: this.correlationId,
       occurredAt: this.occurredAt.toISOString(),
       version: this.version,

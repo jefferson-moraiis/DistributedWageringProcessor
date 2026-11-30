@@ -10,7 +10,7 @@ import { SettlementOutcome } from "../../domain/wagering/wager-settlement";
 import { WagerTransaction, WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
 import { Wallet } from "../../domain/wallet/wallet";
 import { IdGenerator, TransactionScope } from "../ports";
-import { ExecutionContext } from "./wager-command";
+import { eventContextFor, ExecutionContext } from "./wager-command";
 
 export interface DecisionToRecord {
   tx: WagerTransaction;
@@ -18,7 +18,7 @@ export interface DecisionToRecord {
   /** Wallet version read under the row lock, before settlement. */
   expectedWalletVersion: number;
   outcome: SettlementOutcome;
-  /** INSERT for a new transaction, UPDATE for a re-evaluated PENDING_REFERENCE one. */
+  /** INSERT for a new transaction, UPDATE for one already stored (PENDING at intake, or PENDING_REFERENCE). */
   isNew: boolean;
   /** Status before settlement (to emit PendingReference only when first parked). */
   previousStatus: WagerTransactionStatus;
@@ -75,11 +75,6 @@ export class WagerDecisionRecorder {
   }
 
   private eventContext(d: DecisionToRecord) {
-    return {
-      eventId: this.ids.next(),
-      correlationId: d.ctx.correlationId,
-      causationId: d.ctx.causationId,
-      occurredAt: d.at,
-    };
+    return eventContextFor(d.ctx, this.ids.next(), d.at);
   }
 }

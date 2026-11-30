@@ -1,3 +1,4 @@
+import { EventContext } from "../../domain/messaging/integration-event";
 import { Money, MoneyProps } from "../../domain/money/money";
 import { FailureCode } from "../../domain/wagering/failure-code";
 import {
@@ -25,6 +26,14 @@ export interface WagerCommand {
 
 export interface ExecutionContext {
   source: Source;
+  /**
+   * End-to-end id of the request being served (HTTP X-Request-Id, SQS
+   * messageId, or the original request's id when a worker resumes it). The
+   * primary key of observability: it is in every log line, on the
+   * transaction row and in every event it causes.
+   */
+  requestId: string;
+  /** Caller-level chain id (X-Correlation-Id); defaults to the requestId. */
   correlationId: string;
   causationId?: string | undefined;
   /** Present for queue deliveries: dedup record written in the same SQL transaction. */
@@ -64,6 +73,56 @@ export function computeWagerPayloadHash(cmd: WagerCommand): string {
     money: { amount: cmd.money.amount, currency: cmd.money.currency },
     referenceExternalTransactionId: cmd.referenceExternalTransactionId ?? null,
   });
+}
+
+/** A new transaction for `cmd`, born PENDING (the domain validates per-kind rules). */
+export function newWagerTransaction(
+  cmd: WagerCommand,
+  props: { id: string; payloadHash: string; requestId: string; createdAt: Date },
+): WagerTransaction {
+  return WagerTransaction.create({
+    id: props.id,
+    providerId: cmd.providerId,
+    externalTransactionId: cmd.externalTransactionId,
+    idempotencyKey: cmd.idempotencyKey,
+    payloadHash: props.payloadHash,
+    walletId: cmd.walletId,
+    playerId: cmd.playerId,
+    roundId: cmd.roundId,
+    gameId: cmd.gameId,
+    kind: cmd.kind,
+    money: cmd.money,
+    referenceExternalTransactionId: cmd.referenceExternalTransactionId,
+    createdAt: props.createdAt,
+    requestId: props.requestId,
+  });
+}
+
+/** The command a stored transaction was created from (to resume an interrupted one). */
+export function commandOf(tx: WagerTransaction): WagerCommand {
+  return {
+    idempotencyKey: tx.idempotencyKey,
+    providerId: tx.providerId,
+    externalTransactionId: tx.externalTransactionId,
+    playerId: tx.playerId,
+    walletId: tx.walletId,
+    roundId: tx.roundId,
+    gameId: tx.gameId,
+    kind: tx.kind as ExternalWagerKind,
+    money: tx.money,
+    referenceExternalTransactionId: tx.referenceExternalTransactionId,
+  };
+}
+
+/** Event metadata for something caused by the request in `ctx`. */
+export function eventContextFor(ctx: ExecutionContext, eventId: string, occurredAt: Date): EventContext {
+  return {
+    eventId,
+    requestId: ctx.requestId,
+    correlationId: ctx.correlationId,
+    causationId: ctx.causationId,
+    occurredAt,
+  };
 }
 
 export function toWagerResult(tx: WagerTransaction, idempotentReplay: boolean): WagerResult {

@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { ExternalTransactionConflictError, IdempotencyConflictError } from "../../src/application/errors";
+import { computeWagerPayloadHash, WagerCommand } from "../../src/application/wagering/wager-command";
 import { Money } from "../../src/domain/money/money";
 import { FailureCode } from "../../src/domain/wagering/failure-code";
+import { WagerTransactionStatus } from "../../src/domain/wagering/wager-transaction";
 import { assertGlobalLedgerInvariant, walletSnapshot } from "../support/db";
 import { brl, Harness, httpCtx, metricValue, openWallet, startHarness, wager } from "../support/harness";
 
@@ -43,12 +45,12 @@ describe("wallet opening", () => {
 
   test("a second wallet for the same player and currency is a conflict; another currency is fine", async () => {
     const w = await openWallet(h.app, "1.00");
-    const again = h.app.createWallet.execute({ playerId: w.playerId, initialBalance: brl("5.00"), correlationId: "c" });
+    const again = h.app.createWallet.execute({ playerId: w.playerId, initialBalance: brl("5.00"), requestId: "c" });
     await expect(again).rejects.toMatchObject({ code: "WALLET_ALREADY_EXISTS" });
     const usd = await h.app.createWallet.execute({
       playerId: w.playerId,
       initialBalance: Money.from({ amount: "5.00", currency: "USD" }),
-      correlationId: "c",
+      requestId: "c",
     });
     expect(usd.currency).toBe("USD");
   });
@@ -228,6 +230,127 @@ describe("out-of-order references (PENDING_REFERENCE)", () => {
     expect(row).toEqual({ status: "REJECTED", failure_code: "REFERENCE_NOT_FOUND" });
     expect(await outboxEvents([id])).toEqual(["WagerTransactionPendingReference", "WagerTransactionRejected"]);
     expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", entries: 1 });
+  });
+});
+
+describe("intake status (PENDING) and interrupted requests", () => {
+  /** What a request that died right after intake leaves behind: the PENDING row and nothing else. */
+  async function interruptedAfterIntake(cmd: WagerCommand) {
+    const ctx = httpCtx();
+    expect(await h.app.intake.register(cmd, computeWagerPayloadHash(cmd), ctx)).toBe("registered");
+    const [pending] = await h.app.queries.transactionsByRequestId(ctx.requestId);
+    return { ctx, pending: pending! };
+  }
+
+  async function outboxRequestIds(transactionId: string): Promise<string[]> {
+    const rows: { request_id: string }[] = await h.ds.query(
+      `SELECT payload->>'requestId' AS request_id FROM outbox_messages WHERE payload->'data'->>'transactionId' = $1 ORDER BY seq`,
+      [transactionId],
+    );
+    return rows.map((r) => r.request_id);
+  }
+
+  test("an interrupted request is visible as PENDING (by requestId) and does not touch the balance", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "30.00");
+    const { ctx, pending } = await interruptedAfterIntake(cmd);
+    expect(pending).toMatchObject({ status: "PENDING", requestId: ctx.requestId, kind: "BET" });
+    expect(pending.processedAt).toBeUndefined();
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
+    expect(await outboxRequestIds(pending.id)).toEqual([]);
+    await submit(cmd); // leave nothing PENDING behind for other suites
+  });
+
+  test("a retry with the same key applies the PENDING transaction once; later retries are replays", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "30.00");
+    const { pending } = await interruptedAfterIntake(cmd);
+
+    const retry = await submit(cmd);
+    expect(retry.result).toMatchObject({ transactionId: pending.id, status: "PROCESSED", idempotentReplay: false });
+    expect((await submit(cmd)).result).toMatchObject({ transactionId: pending.id, idempotentReplay: true });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
+  });
+
+  test("same key with another payload while PENDING is still a conflict", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "30.00");
+    await interruptedAfterIntake(cmd);
+    await expect(submit({ ...cmd, money: brl("31.00") })).rejects.toBeInstanceOf(IdempotencyConflictError);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
+    await submit(cmd);
+  });
+
+  test("the stalled-transaction worker finishes it under the original requestId", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const { ctx, pending } = await interruptedAfterIntake(wager(w, "BET", "30.00"));
+
+    const claims = await h.app.stalledTransactionQueue.claimStalled(500, 0);
+    const mine = claims.find((c) => c.transactionId === pending.id);
+    expect(mine).toEqual({ transactionId: pending.id, walletId: w.id, requestId: ctx.requestId });
+    const before = await metricValue(h.metrics, "wagering_stalled_transactions_recovered_total");
+
+    expect(await h.app.recoverStalledTransaction.execute(pending.id, mine!.requestId)).toBe("recovered");
+    expect(await h.app.recoverStalledTransaction.execute(pending.id, mine!.requestId)).toBe("skipped");
+
+    const done = await h.app.queries.transaction(pending.id);
+    expect(done).toMatchObject({ status: "PROCESSED", requestId: ctx.requestId });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
+    expect(await outboxRequestIds(pending.id)).toEqual([ctx.requestId, ctx.requestId]);
+    expect(await metricValue(h.metrics, "wagering_stalled_transactions_recovered_total")).toBe(before + 1);
+  });
+
+  test("a recent PENDING transaction (request still in flight) is not claimed", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const { pending } = await interruptedAfterIntake(wager(w, "BET", "1.00"));
+    const claims = await h.app.stalledTransactionQueue.claimStalled(500, 60_000);
+    expect(claims.map((c) => c.transactionId)).not.toContain(pending.id);
+    await submit(wager(w, "BET", "1.00", { externalTransactionId: pending.externalTransactionId }));
+  });
+
+  test("provider retry and worker recovery racing on the same PENDING transaction: applied once", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "30.00");
+    const { ctx, pending } = await interruptedAfterIntake(cmd);
+    await Promise.all([
+      submit(cmd),
+      h.app.recoverStalledTransaction.execute(pending.id, ctx.requestId),
+      submit(cmd),
+      h.app.recoverStalledTransaction.execute(pending.id, ctx.requestId),
+    ]);
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "70.00", debits: 1 });
+    expect((await h.app.queries.transaction(pending.id)).status).toBe(WagerTransactionStatus.Processed);
+  });
+
+  test("intake never waits for the wallet's writers (their FOR NO KEY UPDATE vs the FK's KEY SHARE)", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const writer = h.ds.createQueryRunner();
+    await writer.connect();
+    await writer.startTransaction();
+    try {
+      // A writer in the middle of settling this wallet holds its row lock...
+      await writer.query(`SELECT 1 FROM wallets WHERE id = $1 FOR NO KEY UPDATE`, [w.id]);
+      const cmd = wager(w, "BET", "1.00");
+      const started = performance.now();
+      // ...and the next request is still registered at once (it would wait for lock_timeout otherwise).
+      expect(await h.app.intake.register(cmd, computeWagerPayloadHash(cmd), httpCtx())).toBe("registered");
+      expect(performance.now() - started).toBeLessThan(1_000);
+      await writer.rollbackTransaction();
+      await submit(cmd);
+    } finally {
+      if (writer.isTransactionActive) await writer.rollbackTransaction();
+      await writer.release();
+    }
+  });
+
+  test("exhausted retries mark the PENDING transaction FAILED (not a second row)", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "30.00");
+    const { ctx, pending } = await interruptedAfterIntake(cmd);
+    expect(await h.app.recordWagerFailure.execute(cmd, FailureCode.ProcessingRetriesExhausted, ctx)).toBe(true);
+    const failed = await h.app.queries.transaction(pending.id);
+    expect(failed).toMatchObject({ status: "FAILED", failureCode: FailureCode.ProcessingRetriesExhausted });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "100.00", debits: 0 });
   });
 });
 

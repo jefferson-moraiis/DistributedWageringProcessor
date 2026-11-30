@@ -1,25 +1,39 @@
 import { SQSClient } from "@aws-sdk/client-sqs";
 import { DataSource } from "typeorm";
-import { Clock, IdGenerator, Logger, Metrics, UnitOfWork } from "../application/ports";
+import { ReadinessCheck } from "../application/health/readiness";
+import { Clock, IdGenerator, Logger, Metrics, OutboxStore, UnitOfWork } from "../application/ports";
 import { WageringQueries } from "../application/queries";
 import { WagerDecisionRecorder } from "../application/wagering/decision-recorder";
 import { RecordWagerFailureUseCase } from "../application/wagering/record-wager-failure";
+import { RecoverStalledTransactionUseCase } from "../application/wagering/recover-stalled-transaction";
 import { ResolvePendingReferenceUseCase } from "../application/wagering/resolve-pending-reference";
-import { SubmitWagerTransactionUseCase } from "../application/wagering/submit-wager-transaction";
+import { SubmitWagerTransaction, SubmitWagerTransactionUseCase } from "../application/wagering/submit-wager-transaction";
+import { PersistentWagerIntake, WagerIntake } from "../application/wagering/wager-intake";
 import { CreateWalletUseCase } from "../application/wallets/create-wallet";
 import { ReconcileWalletUseCase } from "../application/wallets/reconcile-wallet";
 import type { AppConfig } from "../config";
 import { ReferenceRetryPolicy, ReferenceRetryPolicyConfig } from "../domain/wagering/reference-retry-policy";
+import { CrashAfterCommit, CrashAfterIntake, CrashAfterOutboxClaim, FaultInjection } from "../infrastructure/fault-injection";
+import { PostgresHealthIndicator, SqsHealthIndicator } from "../infrastructure/health/indicators";
 import { createSqsClient, QueueUrls, resolveQueues } from "../infrastructure/messaging/sqs";
 import { SqsEventPublisher } from "../infrastructure/messaging/sqs-event-publisher";
 import { PromMetrics } from "../infrastructure/observability/prom-metrics";
-import { PgOutboxStore, PgPendingReferenceQueue, PgReconciliationReader } from "../infrastructure/persistence/background-stores";
+import {
+  PgOutboxStore,
+  PgPendingReferenceQueue,
+  PgReconciliationReader,
+  PgStalledTransactionQueue,
+  PgWagerIntakeStore,
+} from "../infrastructure/persistence/stores";
 import { createDataSource } from "../infrastructure/persistence/data-source";
 import { TypeOrmUnitOfWork } from "../infrastructure/persistence/typeorm-unit-of-work";
 import { SystemClock, UuidV7Generator } from "../infrastructure/system";
+import { BackgroundService } from "../infrastructure/workers/background-service";
 import { OutboxPublisherWorker } from "../infrastructure/workers/outbox-publisher";
-import { PendingReferenceWorker } from "../infrastructure/workers/pending-reference-worker";
+import { createPendingReferenceWorker } from "../infrastructure/workers/pending-reference-worker";
+import { createStalledTransactionWorker } from "../infrastructure/workers/stalled-transaction-worker";
 import { SqsWagerConsumer } from "../interface/sqs/wager-consumer";
+import { ServiceLifecycle } from "./service-lifecycle";
 
 export interface ApplicationDeps {
   dataSource: DataSource;
@@ -28,6 +42,8 @@ export interface ApplicationDeps {
   clock?: Clock;
   ids?: IdGenerator;
   referenceRetry?: ReferenceRetryPolicyConfig;
+  /** Test-only crash point inside the use cases (the others wrap transport-level ports). */
+  faultInjection?: FaultInjection;
 }
 
 /** Use cases wired to TypeORM. No HTTP, no SQS: reusable from tests and scripts. */
@@ -39,17 +55,25 @@ export function buildApplication(deps: ApplicationDeps) {
   const recorder = new WagerDecisionRecorder(ids);
   const common = { uow, clock, ids, metrics: deps.metrics, logger: deps.logger };
 
+  let intake: WagerIntake = new PersistentWagerIntake({ store: new PgWagerIntakeStore(deps.dataSource), clock, ids });
+  if (deps.faultInjection === "crash-after-intake") intake = new CrashAfterIntake(intake, deps.logger);
+
+  const submitWager = new SubmitWagerTransactionUseCase({ ...common, intake, retryPolicy, recorder });
+
   return {
     clock,
     ids,
     uow,
-    submitWager: new SubmitWagerTransactionUseCase({ ...common, retryPolicy, recorder }),
+    intake,
+    submitWager,
     resolvePendingReference: new ResolvePendingReferenceUseCase({ ...common, retryPolicy, recorder }),
+    recoverStalledTransaction: new RecoverStalledTransactionUseCase(uow, submitWager, deps.metrics, deps.logger),
     recordWagerFailure: new RecordWagerFailureUseCase(common),
     createWallet: new CreateWalletUseCase(common),
     reconcileWallet: new ReconcileWalletUseCase(new PgReconciliationReader(deps.dataSource), deps.metrics, deps.logger),
     queries: new WageringQueries(uow),
     pendingReferenceQueue: new PgPendingReferenceQueue(deps.dataSource),
+    stalledTransactionQueue: new PgStalledTransactionQueue(deps.dataSource),
     outboxStore: new PgOutboxStore(deps.dataSource),
   };
 }
@@ -64,9 +88,8 @@ export interface Container {
   sqs: SQSClient;
   queues: QueueUrls;
   app: Application;
-  consumer?: SqsWagerConsumer;
-  outboxWorker?: OutboxPublisherWorker;
-  pendingReferenceWorker?: PendingReferenceWorker;
+  readiness: ReadinessCheck;
+  lifecycle: ServiceLifecycle;
 }
 
 async function withStartupRetry<T>(what: string, attempts: number, logger: Logger, fn: () => Promise<T>): Promise<T> {
@@ -99,6 +122,7 @@ export async function buildContainer(config: AppConfig, logger: Logger): Promise
     dataSource,
     metrics,
     logger,
+    faultInjection: config.FAULT_INJECTION,
     referenceRetry: {
       baseDelayMs: config.REFERENCE_RETRY_BASE_MS,
       maxDelayMs: config.REFERENCE_RETRY_MAX_MS,
@@ -107,48 +131,93 @@ export async function buildContainer(config: AppConfig, logger: Logger): Promise
     },
   });
 
-  const container: Container = { config, logger, metrics, dataSource, sqs, queues, app };
-
-  if (config.ENABLE_SQS_CONSUMER) {
-    container.consumer = new SqsWagerConsumer(sqs, app.submitWager, app.recordWagerFailure, metrics, logger, {
-      queueUrl: queues.wager,
-      dlqUrl: queues.dlq,
-      consumerName: "wager-transactions-consumer",
-      waitTimeSeconds: config.SQS_WAIT_TIME_SECONDS,
-      visibilityTimeoutSeconds: config.SQS_VISIBILITY_TIMEOUT_SECONDS,
-      batchSize: config.SQS_BATCH_SIZE,
-      maxAttempts: config.SQS_MAX_ATTEMPTS,
-      retryBaseSeconds: config.SQS_RETRY_BASE_SECONDS,
-      retryMaxSeconds: config.SQS_RETRY_MAX_SECONDS,
-      shutdownTimeoutMs: config.SHUTDOWN_TIMEOUT_MS,
-      crashAfterCommitBeforeAck: config.FAULT_INJECTION === "crash-after-commit-before-ack",
-    });
-  }
-  if (config.ENABLE_OUTBOX_PUBLISHER) {
-    container.outboxWorker = new OutboxPublisherWorker(
-      app.outboxStore,
-      new SqsEventPublisher(sqs, queues.events),
-      app.clock,
-      metrics,
-      logger,
-      {
-        instanceId: config.INSTANCE_ID,
-        batchSize: config.OUTBOX_BATCH_SIZE,
-        leaseMs: config.OUTBOX_LEASE_MS,
-        pollIntervalMs: config.OUTBOX_POLL_INTERVAL_MS,
-        backoff: { baseDelayMs: config.OUTBOX_RETRY_BASE_MS, maxDelayMs: config.OUTBOX_RETRY_MAX_MS },
-        crashAfterClaim: config.FAULT_INJECTION === "crash-after-outbox-claim",
+  const intakeStage = buildIntakeServices(config, app, sqs, queues, metrics, logger);
+  const relayStage = buildRelayServices(config, app, sqs, queues, metrics, logger);
+  const lifecycle = new ServiceLifecycle(
+    [intakeStage, relayStage],
+    [
+      async () => {
+        if (dataSource.isInitialized) await dataSource.destroy();
       },
+      () => sqs.destroy(),
+    ],
+    logger,
+  );
+
+  const readiness = new ReadinessCheck([new PostgresHealthIndicator(dataSource), new SqsHealthIndicator(sqs, queues.wager)]);
+  return { config, logger, metrics, dataSource, sqs, queues, app, readiness, lifecycle };
+}
+
+/** Services that take in or resume work; stopped first on shutdown. */
+function buildIntakeServices(
+  config: AppConfig,
+  app: Application,
+  sqs: SQSClient,
+  queues: QueueUrls,
+  metrics: PromMetrics,
+  logger: Logger,
+): BackgroundService[] {
+  const services: BackgroundService[] = [];
+  if (config.ENABLE_SQS_CONSUMER) {
+    const submit: SubmitWagerTransaction =
+      config.FAULT_INJECTION === "crash-after-commit-before-ack" ? new CrashAfterCommit(app.submitWager, logger) : app.submitWager;
+    services.push(
+      new SqsWagerConsumer(sqs, submit, app.recordWagerFailure, metrics, logger, {
+        queueUrl: queues.wager,
+        dlqUrl: queues.dlq,
+        consumerName: "wager-transactions-consumer",
+        waitTimeSeconds: config.SQS_WAIT_TIME_SECONDS,
+        visibilityTimeoutSeconds: config.SQS_VISIBILITY_TIMEOUT_SECONDS,
+        batchSize: config.SQS_BATCH_SIZE,
+        maxAttempts: config.SQS_MAX_ATTEMPTS,
+        retryBaseSeconds: config.SQS_RETRY_BASE_SECONDS,
+        retryMaxSeconds: config.SQS_RETRY_MAX_SECONDS,
+        shutdownTimeoutMs: config.SHUTDOWN_TIMEOUT_MS,
+      }),
     );
   }
   if (config.ENABLE_PENDING_REFERENCE_WORKER) {
-    container.pendingReferenceWorker = new PendingReferenceWorker(app.pendingReferenceQueue, app.resolvePendingReference, logger, {
-      batchSize: config.PENDING_REFERENCE_BATCH_SIZE,
-      leaseMs: config.PENDING_REFERENCE_LEASE_MS,
-      pollIntervalMs: config.PENDING_REFERENCE_POLL_INTERVAL_MS,
-    });
+    services.push(
+      createPendingReferenceWorker(app.pendingReferenceQueue, app.resolvePendingReference, logger, {
+        batchSize: config.PENDING_REFERENCE_BATCH_SIZE,
+        leaseMs: config.PENDING_REFERENCE_LEASE_MS,
+        pollIntervalMs: config.PENDING_REFERENCE_POLL_INTERVAL_MS,
+      }),
+    );
   }
-  return container;
+  if (config.ENABLE_STALLED_TRANSACTION_WORKER) {
+    services.push(
+      createStalledTransactionWorker(app.stalledTransactionQueue, app.recoverStalledTransaction, metrics, logger, {
+        batchSize: config.STALLED_TRANSACTION_BATCH_SIZE,
+        stalledAfterMs: config.STALLED_TRANSACTION_AFTER_MS,
+        pollIntervalMs: config.STALLED_TRANSACTION_POLL_INTERVAL_MS,
+      }),
+    );
+  }
+  return services;
+}
+
+/** The outbox relay; stopped last so it can flush what the intake stage committed. */
+function buildRelayServices(
+  config: AppConfig,
+  app: Application,
+  sqs: SQSClient,
+  queues: QueueUrls,
+  metrics: PromMetrics,
+  logger: Logger,
+): BackgroundService[] {
+  if (!config.ENABLE_OUTBOX_PUBLISHER) return [];
+  const store: OutboxStore =
+    config.FAULT_INJECTION === "crash-after-outbox-claim" ? new CrashAfterOutboxClaim(app.outboxStore, logger) : app.outboxStore;
+  return [
+    new OutboxPublisherWorker(store, new SqsEventPublisher(sqs, queues.events), app.clock, metrics, logger, {
+      instanceId: config.INSTANCE_ID,
+      batchSize: config.OUTBOX_BATCH_SIZE,
+      leaseMs: config.OUTBOX_LEASE_MS,
+      pollIntervalMs: config.OUTBOX_POLL_INTERVAL_MS,
+      backoff: { baseDelayMs: config.OUTBOX_RETRY_BASE_MS, maxDelayMs: config.OUTBOX_RETRY_MAX_MS },
+    }),
+  ];
 }
 
 export { createSqsClient };

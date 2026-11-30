@@ -7,50 +7,54 @@ import {
   OnApplicationBootstrap,
   OnApplicationShutdown,
 } from "@nestjs/common";
-import { PROVIDER_IDENTITY, ProviderAuthGuard, UnauthenticatedProviderIdentity } from "../interface/http/auth";
-import { OpsController, WageringController, WalletsController } from "../interface/http/controllers";
+import { PROVIDER_IDENTITY, ProviderAuthGuard, UnauthenticatedProviderIdentity } from "../interface/http/auth/provider-auth.guard";
+import { BUSINESS_CONTROLLERS, OPERATIONS_CONTROLLERS } from "../interface/http";
 import type { Container } from "./container";
+import type { ServiceLifecycle } from "./service-lifecycle";
 import { TOKENS } from "./tokens";
 
-/**
- * Starts the background workers once Nest is up and stops them, in order,
- * on SIGTERM: stop pulling work first (consumer, workers), then close the
- * database pool after the HTTP server has drained.
- */
+/** Bridges Nest's lifecycle hooks to the ServiceLifecycle (start workers, staged stop, close resources). */
 @Injectable()
-class WorkerLifecycle implements OnApplicationBootstrap, BeforeApplicationShutdown, OnApplicationShutdown {
-  constructor(@Inject(TOKENS.container) private readonly c: Container) {}
+class LifecycleHooks implements OnApplicationBootstrap, BeforeApplicationShutdown, OnApplicationShutdown {
+  constructor(@Inject(TOKENS.lifecycle) private readonly lifecycle: ServiceLifecycle) {}
 
   onApplicationBootstrap(): void {
-    this.c.consumer?.start();
-    this.c.outboxWorker?.start();
-    this.c.pendingReferenceWorker?.start();
+    this.lifecycle.start();
   }
 
-  async beforeApplicationShutdown(signal?: string): Promise<void> {
-    this.c.logger.info("shutting down", { signal });
-    await Promise.all([this.c.consumer?.stop(), this.c.pendingReferenceWorker?.stop()]);
-    await this.c.outboxWorker?.stop();
+  beforeApplicationShutdown(signal?: string): Promise<void> {
+    return this.lifecycle.stop(signal);
   }
 
-  async onApplicationShutdown(): Promise<void> {
-    if (this.c.dataSource.isInitialized) await this.c.dataSource.destroy();
-    this.c.sqs.destroy();
-    this.c.logger.info("shutdown complete");
+  onApplicationShutdown(): Promise<void> {
+    return this.lifecycle.close();
   }
 }
 
+/**
+ * Composition root for Nest: every controller receives exactly the port it
+ * needs, bound here from the container.
+ */
 @Module({})
 export class AppModule {
   static register(container: Container): DynamicModule {
+    const { app } = container;
     return {
       module: AppModule,
-      controllers: container.config.ENABLE_HTTP ? [WalletsController, WageringController, OpsController] : [OpsController],
+      controllers: container.config.ENABLE_HTTP ? [...BUSINESS_CONTROLLERS, ...OPERATIONS_CONTROLLERS] : OPERATIONS_CONTROLLERS,
       providers: [
-        { provide: TOKENS.container, useValue: container },
+        { provide: TOKENS.createWallet, useValue: app.createWallet },
+        { provide: TOKENS.reconcileWallet, useValue: app.reconcileWallet },
+        { provide: TOKENS.walletQueries, useValue: app.queries },
+        { provide: TOKENS.submitWager, useValue: app.submitWager },
+        { provide: TOKENS.transactionQueries, useValue: app.queries },
+        { provide: TOKENS.readiness, useValue: container.readiness },
+        { provide: TOKENS.metricsRegistry, useValue: container.metrics.registry },
+        { provide: TOKENS.instanceId, useValue: container.config.INSTANCE_ID },
+        { provide: TOKENS.lifecycle, useValue: container.lifecycle },
         { provide: PROVIDER_IDENTITY, useClass: UnauthenticatedProviderIdentity },
         ProviderAuthGuard,
-        WorkerLifecycle,
+        LifecycleHooks,
       ],
     };
   }

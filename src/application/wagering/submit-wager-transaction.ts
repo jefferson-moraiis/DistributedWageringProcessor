@@ -5,205 +5,198 @@ import { FailureCode } from "../../domain/wagering/failure-code";
 import { ReferenceRetryPolicy } from "../../domain/wagering/reference-retry-policy";
 import { settleWagerTransaction } from "../../domain/wagering/wager-settlement";
 import { WagerTransaction, WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
+import { Wallet } from "../../domain/wallet/wallet";
 import { ExternalTransactionConflictError, IdempotencyConflictError, InboxPayloadConflictError } from "../errors";
 import { Clock, IdGenerator, Logger, Metrics, TransactionScope, UnitOfWork } from "../ports";
 import { retryOnConcurrencyConflict } from "../retry";
 import { WagerDecisionRecorder } from "./decision-recorder";
 import {
   computeWagerPayloadHash,
+  eventContextFor,
   ExecutionContext,
+  newWagerTransaction,
   replayOrConflict,
   toWagerResult,
   WagerCommand,
   WagerOutcome,
+  WagerResult,
 } from "./wager-command";
+import { WagerIntake } from "./wager-intake";
+import { ObservedAttempt, WagerOutcomeObserver } from "./wager-outcome-observer";
+
+/** Entry point shared by HTTP, SQS and the stalled-transaction worker. */
+export interface SubmitWagerTransaction {
+  execute(cmd: WagerCommand, ctx: ExecutionContext): Promise<WagerOutcome>;
+}
 
 export interface SubmitWagerDeps {
   uow: UnitOfWork;
   clock: Clock;
   ids: IdGenerator;
+  intake: WagerIntake;
   retryPolicy: ReferenceRetryPolicy;
   recorder: WagerDecisionRecorder;
   metrics: Metrics;
   logger: Logger;
 }
 
-type Attempt = WagerOutcome & { decided: boolean; kind: string };
+type InboxContext = NonNullable<ExecutionContext["inbox"]>;
 
 /**
- * Single entry point for BET / WIN / LOSS / REFUND / ROLLBACK, used verbatim
- * by the HTTP controller and the SQS consumer.
+ * Single entry point for BET / WIN / LOSS / REFUND / ROLLBACK.
  *
- * One SQL transaction per attempt:
+ * Step 1, intake (own commit): the transaction is stored as PENDING, so an
+ * interrupted request is never invisible.
+ *
+ * Step 2, settlement (one SQL transaction per attempt):
  *   1. inbox insert (queue only)       -> duplicate delivery stops here
- *   2. SELECT wallet FOR UPDATE        -> per-wallet serialization point
- *   3. idempotency lookup              -> replay or conflict
- *   4. settle (pure domain)            -> processed / rejected / pending
+ *   2. SELECT wallet FOR NO KEY UPDATE -> per-wallet serialization point
+ *   3. idempotency lookup              -> replay, conflict, or the PENDING row to apply
+ *   4. settle (pure domain)            -> processed / rejected / pending reference
  *   5. tx row + wallet + ledger + outbox, then COMMIT
  *
- * Lost races (unique violation on the idempotency constraints, deadlock,
- * version check) are retried from scratch; the retry sees the winner's commit
- * and turns into a replay, so no retry can duplicate an effect.
+ * Lost races (unique violation, deadlock, version check) are retried from
+ * scratch; the retry sees the winner's commit and turns into a replay, so no
+ * retry can duplicate an effect.
  */
-export class SubmitWagerTransactionUseCase {
-  constructor(private readonly deps: SubmitWagerDeps) {}
+export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
+  private readonly observer: WagerOutcomeObserver;
+
+  constructor(private readonly deps: SubmitWagerDeps) {
+    this.observer = new WagerOutcomeObserver(deps.metrics, deps.logger);
+  }
 
   async execute(cmd: WagerCommand, ctx: ExecutionContext): Promise<WagerOutcome> {
     const started = performance.now();
     const payloadHash = computeWagerPayloadHash(cmd);
     try {
-      const attempt = await retryOnConcurrencyConflict(() => this.attempt(cmd, payloadHash, ctx), {
+      await this.deps.intake.register(cmd, payloadHash, ctx);
+      const attempt = await retryOnConcurrencyConflict(() => this.settle(cmd, payloadHash, ctx), {
         operation: "submit_wager_transaction",
         maxAttempts: 5,
         metrics: this.deps.metrics,
       });
-      this.observe(cmd, ctx, attempt);
+      this.observer.succeeded(cmd, ctx, attempt);
       return { result: attempt.result, duplicateMessage: attempt.duplicateMessage };
     } catch (error) {
       if (error instanceof IdempotencyConflictError || error instanceof ExternalTransactionConflictError) {
-        this.deps.metrics.idempotencyConflict(ctx.source);
-        this.deps.logger.warn("idempotency conflict", {
-          providerId: cmd.providerId,
-          walletId: cmd.walletId,
-          errorCode: error.code,
-        });
+        this.observer.idempotencyConflict(cmd, ctx, error);
       }
       throw error;
     } finally {
-      this.deps.metrics.processingDuration(ctx.source, (performance.now() - started) / 1000);
+      this.observer.duration(ctx, (performance.now() - started) / 1000);
     }
   }
 
-  private attempt(cmd: WagerCommand, payloadHash: string, ctx: ExecutionContext): Promise<Attempt> {
+  private settle(cmd: WagerCommand, payloadHash: string, ctx: ExecutionContext): Promise<ObservedAttempt> {
     return this.deps.uow.run(async (scope) => {
       const now = this.deps.clock.now();
 
-      if (ctx.inbox) {
-        const inserted = await scope.inbox.tryInsert(this.inboxRecord(ctx.inbox, now));
-        if (!inserted) {
-          return this.duplicateDelivery(scope, cmd, ctx.inbox);
-        }
+      if (ctx.inbox && !(await scope.inbox.tryInsert(this.inboxRecord(ctx.inbox, now)))) {
+        return this.duplicateDelivery(scope, cmd, ctx.inbox);
       }
 
       // Serialization point. Every writer of this wallet waits here until the
       // current holder commits; READ COMMITTED then gives us its result.
       const wallet = await scope.wallets.lockById(cmd.walletId);
 
-      const existing = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
-      if (existing) {
-        return { result: replayOrConflict(existing, payloadHash), duplicateMessage: false, decided: false, kind: cmd.kind };
+      const stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
+      if (stored && !stored.awaitsProcessing()) {
+        return { result: replayOrConflict(stored, payloadHash), duplicateMessage: false, decided: false };
       }
-      const sameExternal = await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId);
-      if (sameExternal) {
+      if (stored && !stored.matchesPayload(payloadHash)) {
+        throw new IdempotencyConflictError(stored.idempotencyKey);
+      }
+      if (!stored && (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId))) {
         throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
       }
-
       if (!wallet) {
-        // Nothing to attach a transaction row to (FK): record the rejection as an event only.
-        await scope.outbox.enqueue([
-          OutboxMessage.enqueue(
-            WagerTransactionRejected.unpersisted(
-              {
-                providerId: cmd.providerId,
-                externalTransactionId: cmd.externalTransactionId,
-                walletId: cmd.walletId,
-                playerId: cmd.playerId,
-                roundId: cmd.roundId,
-                gameId: cmd.gameId,
-                kind: cmd.kind,
-                money: cmd.money.toJSON(),
-                failureCode: FailureCode.WalletNotFound,
-              },
-              { eventId: this.deps.ids.next(), correlationId: ctx.correlationId, causationId: ctx.causationId, occurredAt: now },
-            ),
-          ),
-        ]);
-        return {
-          result: {
-            transactionId: null,
-            status: WagerTransactionStatus.Rejected,
-            balance: null,
-            failureCode: FailureCode.WalletNotFound,
-            idempotentReplay: false,
-          },
-          duplicateMessage: false,
-          decided: true,
-          kind: cmd.kind,
-        };
+        return this.rejectUnknownWallet(scope, cmd, ctx, now);
       }
 
-      const tx = WagerTransaction.create({
-        id: this.deps.ids.next(),
-        providerId: cmd.providerId,
-        externalTransactionId: cmd.externalTransactionId,
-        idempotencyKey: cmd.idempotencyKey,
-        payloadHash,
-        walletId: cmd.walletId,
-        playerId: cmd.playerId,
-        roundId: cmd.roundId,
-        gameId: cmd.gameId,
-        kind: cmd.kind,
-        money: cmd.money,
-        referenceExternalTransactionId: cmd.referenceExternalTransactionId,
-        createdAt: now,
-      });
-
-      const reference = tx.referenceExternalTransactionId
-        ? await scope.transactions.findByExternalId(tx.providerId, tx.referenceExternalTransactionId)
-        : undefined;
-      const referenceAlreadyReversed = reference ? await scope.transactions.isReversed(reference.id) : false;
-
-      const expectedWalletVersion = wallet.version;
-      const previousStatus = tx.status;
-      const outcome = settleWagerTransaction({
-        transaction: tx,
-        wallet,
-        reference,
-        referenceAlreadyReversed,
-        retry: this.deps.retryPolicy.first(now),
-        ledgerEntryId: this.deps.ids.next(),
-        at: now,
-      });
-
-      await this.deps.recorder.record(scope, {
-        tx,
-        wallet,
-        expectedWalletVersion,
-        outcome,
-        isNew: true,
-        previousStatus,
-        ctx,
-        at: now,
-      });
-
-      return { result: toWagerResult(tx, false), duplicateMessage: false, decided: true, kind: cmd.kind };
+      // Normally the PENDING row from intake; a fresh one only if the wallet
+      // appeared between intake and now.
+      const tx = stored ?? newWagerTransaction(cmd, { id: this.deps.ids.next(), payloadHash, requestId: ctx.requestId, createdAt: now });
+      await this.apply(scope, tx, wallet, { isNew: !stored, ctx, now });
+      return { result: toWagerResult(tx, false), duplicateMessage: false, decided: true };
     });
   }
 
-  /** Inbox hit: the effects of this exact message are already committed. */
-  private async duplicateDelivery(
+  private async apply(
+    scope: TransactionScope,
+    tx: WagerTransaction,
+    wallet: Wallet,
+    opts: { isNew: boolean; ctx: ExecutionContext; now: Date },
+  ): Promise<void> {
+    const reference = tx.referenceExternalTransactionId
+      ? await scope.transactions.findByExternalId(tx.providerId, tx.referenceExternalTransactionId)
+      : undefined;
+    const referenceAlreadyReversed = reference ? await scope.transactions.isReversed(reference.id) : false;
+
+    const expectedWalletVersion = wallet.version;
+    const previousStatus = tx.status;
+    const outcome = settleWagerTransaction({
+      transaction: tx,
+      wallet,
+      reference,
+      referenceAlreadyReversed,
+      retry: this.deps.retryPolicy.first(opts.now),
+      ledgerEntryId: this.deps.ids.next(),
+      at: opts.now,
+    });
+
+    await this.deps.recorder.record(scope, {
+      tx,
+      wallet,
+      expectedWalletVersion,
+      outcome,
+      isNew: opts.isNew,
+      previousStatus,
+      ctx: opts.ctx,
+      at: opts.now,
+    });
+  }
+
+  /** Nothing to attach a transaction row to (FK): the rejection is recorded as an event only. */
+  private async rejectUnknownWallet(
     scope: TransactionScope,
     cmd: WagerCommand,
-    inbox: NonNullable<ExecutionContext["inbox"]>,
-  ): Promise<Attempt> {
+    ctx: ExecutionContext,
+    now: Date,
+  ): Promise<ObservedAttempt> {
+    await scope.outbox.enqueue([
+      OutboxMessage.enqueue(
+        WagerTransactionRejected.unpersisted(
+          {
+            providerId: cmd.providerId,
+            externalTransactionId: cmd.externalTransactionId,
+            walletId: cmd.walletId,
+            playerId: cmd.playerId,
+            roundId: cmd.roundId,
+            gameId: cmd.gameId,
+            kind: cmd.kind,
+            money: cmd.money.toJSON(),
+            failureCode: FailureCode.WalletNotFound,
+          },
+          eventContextFor(ctx, this.deps.ids.next(), now),
+        ),
+      ),
+    ]);
+    return { result: unknownWalletResult(false), duplicateMessage: false, decided: true };
+  }
+
+  /** Inbox hit: the effects of this exact message are already committed. */
+  private async duplicateDelivery(scope: TransactionScope, cmd: WagerCommand, inbox: InboxContext): Promise<ObservedAttempt> {
     const recorded = await scope.inbox.find(inbox.consumerName, inbox.messageId);
     if (recorded && !recorded.matchesPayload(inbox.payloadHash)) {
       throw new InboxPayloadConflictError(inbox.messageId);
     }
     const stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
-    const result = stored
-      ? toWagerResult(stored, true)
-      : {
-          transactionId: null,
-          status: WagerTransactionStatus.Rejected,
-          balance: null,
-          failureCode: FailureCode.WalletNotFound,
-          idempotentReplay: true,
-        };
-    return { result, duplicateMessage: true, decided: false, kind: cmd.kind };
+    const result = stored ? toWagerResult(stored, true) : unknownWalletResult(true);
+    return { result, duplicateMessage: true, decided: false };
   }
 
-  private inboxRecord(inbox: NonNullable<ExecutionContext["inbox"]>, now: Date): InboxMessage {
+  private inboxRecord(inbox: InboxContext, now: Date): InboxMessage {
     const message = InboxMessage.receive({
       messageId: inbox.messageId,
       consumerName: inbox.consumerName,
@@ -214,34 +207,14 @@ export class SubmitWagerTransactionUseCase {
     message.markProcessed(now);
     return message;
   }
+}
 
-  private observe(cmd: WagerCommand, ctx: ExecutionContext, attempt: Attempt): void {
-    const { result } = attempt;
-    if (attempt.decided) {
-      this.deps.metrics.transactionDecided({
-        source: ctx.source,
-        kind: attempt.kind,
-        status: result.status,
-        failureCode: result.failureCode ?? undefined,
-      });
-      if (result.status === WagerTransactionStatus.PendingReference) {
-        this.deps.metrics.pendingReference("parked");
-      }
-    } else {
-      this.deps.metrics.duplicateDetected({
-        source: ctx.source,
-        layer: attempt.duplicateMessage ? "inbox" : "idempotency_key",
-      });
-    }
-    this.deps.logger.info(attempt.decided ? "wager transaction decided" : "wager transaction replayed", {
-      transactionId: result.transactionId,
-      walletId: cmd.walletId,
-      providerId: cmd.providerId,
-      kind: cmd.kind,
-      status: result.status,
-      failureCode: result.failureCode,
-      idempotentReplay: result.idempotentReplay,
-      duplicateMessage: attempt.duplicateMessage,
-    });
-  }
+function unknownWalletResult(idempotentReplay: boolean): WagerResult {
+  return {
+    transactionId: null,
+    status: WagerTransactionStatus.Rejected,
+    balance: null,
+    failureCode: FailureCode.WalletNotFound,
+    idempotentReplay,
+  };
 }

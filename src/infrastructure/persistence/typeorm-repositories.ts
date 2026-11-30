@@ -76,7 +76,13 @@ export class TypeOrmWalletRepository implements WalletRepository {
   }
 
   /**
-   * Row lock on the wallet (SELECT ... FOR UPDATE). Per-wallet, never global.
+   * Row lock on the wallet (SELECT ... FOR NO KEY UPDATE). Per-wallet, never global.
+   *
+   * NO KEY UPDATE, not UPDATE: it still serializes every writer of the wallet
+   * (it conflicts with itself), but not with the FOR KEY SHARE lock that a
+   * foreign-key check takes — so registering a transaction at intake (an
+   * INSERT referencing the wallet) never queues behind a hot wallet's writers.
+   * The wallet's key columns never change, which is what makes this enough.
    *
    * First tries NOWAIT inside a savepoint purely to *measure* contention (the
    * `lock_conflicts_total{reason="contended"}` metric); if the row is busy it
@@ -88,7 +94,7 @@ export class TypeOrmWalletRepository implements WalletRepository {
     try {
       const record = await repo
         .createQueryBuilder("w")
-        .setLock("pessimistic_write")
+        .setLock("for_no_key_update")
         .setOnLocked("nowait")
         .where("w.id = :id", { id })
         .getOne();
@@ -100,7 +106,7 @@ export class TypeOrmWalletRepository implements WalletRepository {
       this.metrics.lockConflict("contended");
     }
     const started = performance.now();
-    const record = await repo.createQueryBuilder("w").setLock("pessimistic_write").where("w.id = :id", { id }).getOne();
+    const record = await repo.createQueryBuilder("w").setLock("for_no_key_update").where("w.id = :id", { id }).getOne();
     this.metrics.lockWait((performance.now() - started) / 1000);
     return record ? recordToWallet(record) : undefined;
   }
@@ -157,6 +163,11 @@ export class TypeOrmWagerTransactionRepository implements WagerTransactionReposi
   async findByExternalId(providerId: string, externalTransactionId: string): Promise<WagerTransaction | undefined> {
     const r = await this.repo.findOneBy({ providerId, externalTransactionId });
     return r ? recordToTransaction(r) : undefined;
+  }
+
+  async findByRequestId(requestId: string): Promise<WagerTransaction[]> {
+    const rows = await this.repo.find({ where: { requestId }, order: { createdAt: "ASC" }, take: 100 });
+    return rows.map(recordToTransaction);
   }
 
   async insert(tx: WagerTransaction): Promise<void> {

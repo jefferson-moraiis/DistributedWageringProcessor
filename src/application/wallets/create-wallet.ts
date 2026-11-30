@@ -9,7 +9,10 @@ import { Clock, IdGenerator, Logger, Metrics, UnitOfWork } from "../ports";
 export interface CreateWalletCommand {
   playerId: string;
   initialBalance: Money;
-  correlationId: string;
+  /** End-to-end id of the request (stored on the OPENING transaction, carried by its event). */
+  requestId: string;
+  /** Caller-level chain id; defaults to the requestId. */
+  correlationId?: string | undefined;
 }
 
 export interface CreateWalletDeps {
@@ -26,7 +29,11 @@ export interface CreateWalletDeps {
  * the wallet row. A second wallet for the same (playerId, currency) fails on
  * the unique constraint and surfaces as WalletAlreadyExistsError.
  */
-export class CreateWalletUseCase {
+export interface CreateWallet {
+  execute(cmd: CreateWalletCommand): Promise<Wallet>;
+}
+
+export class CreateWalletUseCase implements CreateWallet {
   constructor(private readonly deps: CreateWalletDeps) {}
 
   async execute(cmd: CreateWalletCommand): Promise<Wallet> {
@@ -58,6 +65,7 @@ export class CreateWalletUseCase {
             initialBalance: cmd.initialBalance.toJSON(),
           }),
           at: now,
+          requestId: cmd.requestId,
         });
         await scope.transactions.insert(tx);
         await scope.ledger.append(openingEntry);
@@ -65,7 +73,8 @@ export class CreateWalletUseCase {
           OutboxMessage.enqueue(
             WalletBalanceChanged.from(wallet, openingEntry, {
               eventId: this.deps.ids.next(),
-              correlationId: cmd.correlationId,
+              requestId: cmd.requestId,
+              correlationId: cmd.correlationId ?? cmd.requestId,
               occurredAt: now,
             }),
           ),

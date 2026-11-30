@@ -60,7 +60,7 @@ export async function openWallet(app: Application, amount: string, currency = "B
   const wallet = await app.createWallet.execute({
     playerId,
     initialBalance: Money.from({ amount, currency }),
-    correlationId: uuid(),
+    requestId: uuid(),
   });
   return { id: wallet.id, playerId };
 }
@@ -87,7 +87,10 @@ export function wager(
   };
 }
 
-export const httpCtx = (): ExecutionContext => ({ source: "http", correlationId: uuid() });
+export const httpCtx = (): ExecutionContext => {
+  const requestId = uuid();
+  return { source: "http", requestId, correlationId: requestId };
+};
 
 /** Wraps a UnitOfWork so a chosen repository call fails inside the SQL transaction. */
 export function failingUnitOfWork(inner: UnitOfWork, failOn: "outbox.enqueue" | "ledger.append", error = new Error("injected failure")): UnitOfWork {

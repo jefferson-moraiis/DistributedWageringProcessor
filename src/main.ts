@@ -1,19 +1,10 @@
 import "reflect-metadata";
 import { NestFactory } from "@nestjs/core";
-import { apiReference } from "@scalar/nestjs-api-reference";
-import type { NextFunction, Request, Response } from "express";
 import { AppModule } from "./app/app.module";
 import { buildContainer } from "./app/container";
 import { loadConfig } from "./config";
-import { JsonLogger, LogContext } from "./infrastructure/observability/logger";
-import { HttpErrorFilter } from "./interface/http/error-mapping";
-import { openApiDocument } from "./interface/http/openapi";
-
-const CORRELATION_HEADER = "x-correlation-id";
-const VALID_CORRELATION = /^[\x21-\x7E]{1,128}$/;
-/** Scalar's browser bundle, pinned (the default CDN URL floats to the latest release). */
-const SCALAR_CDN = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.78.1";
-const QUIET_PATHS = ["/health", "/metrics", "/docs", "/openapi.json"];
+import { JsonLogger } from "./infrastructure/observability/logger";
+import { configureHttpPipeline } from "./interface/http";
 
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
@@ -22,33 +13,9 @@ async function bootstrap(): Promise<void> {
 
   const app = await NestFactory.create(AppModule.register(container), { logger, bufferLogs: false });
   app.enableShutdownHooks(["SIGTERM", "SIGINT"]);
-  app.useGlobalFilters(new HttpErrorFilter(logger));
-
-  // Correlation id + structured access log for every request.
-  app.use((req: Request & { correlationId?: string }, res: Response, next: NextFunction) => {
-    const incoming = req.header(CORRELATION_HEADER);
-    const correlationId = incoming && VALID_CORRELATION.test(incoming) ? incoming : Bun.randomUUIDv7();
-    req.correlationId = correlationId;
-    res.setHeader("X-Correlation-Id", correlationId);
-    const started = performance.now();
-    LogContext.run({ correlationId }, () => {
-      res.on("finish", () => {
-        if (QUIET_PATHS.some((p) => req.path.startsWith(p))) return;
-        logger.info("http request", {
-          method: req.method,
-          path: req.route?.path ?? req.path,
-          status: res.statusCode,
-          durationMs: Math.round((performance.now() - started) * 100) / 100,
-        });
-      });
-      next();
-    });
-  });
+  configureHttpPipeline(app, logger, { apiReference: config.ENABLE_HTTP });
 
   if (config.ENABLE_HTTP) {
-    // API reference: OpenAPI document + Scalar UI (unauthenticated, like health).
-    app.use("/openapi.json", (_req: Request, res: Response) => res.json(openApiDocument));
-    app.use("/docs", apiReference({ url: "/openapi.json", cdn: SCALAR_CDN, pageTitle: "Wagering Processor API" }));
     await app.listen(config.PORT, "0.0.0.0");
   } else {
     await app.init();
@@ -59,6 +26,7 @@ async function bootstrap(): Promise<void> {
     consumer: config.ENABLE_SQS_CONSUMER,
     outboxPublisher: config.ENABLE_OUTBOX_PUBLISHER,
     pendingReferenceWorker: config.ENABLE_PENDING_REFERENCE_WORKER,
+    stalledTransactionWorker: config.ENABLE_STALLED_TRANSACTION_WORKER,
     faultInjection: config.FAULT_INJECTION === "none" ? undefined : config.FAULT_INJECTION,
   });
 }

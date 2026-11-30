@@ -114,6 +114,31 @@ describe("SQS consumer", () => {
     expect(inbox).toHaveLength(1);
   });
 
+  test("requestId: the producer's when sent, else the messageId; stored on the row and carried by the events", async () => {
+    const q = await isolatedQueues("request-id");
+    const w = await openWallet(h.app, "100.00");
+    running(consumerFor(q));
+    const withId = betData(w, "1.00");
+    const withoutId = betData(w, "2.00");
+    const producerRequestId = `producer-req-${uuid()}`;
+    const plainMessageId = `msg-${uuid()}`;
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: `msg-${uuid()}`, walletId: w.id, data: withId, requestId: producerRequestId });
+    await sendWagerMessage(sqs, q.urls.wager, { messageId: plainMessageId, walletId: w.id, data: withoutId });
+    await waitFor(queueEmpty(q.urls.wager), 15_000, "messages acked");
+
+    const rows: { request_id: string; events: string[] }[] = await h.ds.query(
+      `SELECT t.request_id,
+              array(SELECT DISTINCT o.payload->>'requestId' FROM outbox_messages o
+                     WHERE o.payload->'data'->>'transactionId' = t.id::text) AS events
+         FROM wager_transactions t WHERE t.idempotency_key = ANY($1) ORDER BY t.amount`,
+      [[withId.idempotencyKey, withoutId.idempotencyKey]],
+    );
+    expect(rows).toEqual([
+      { request_id: producerRequestId, events: [producerRequestId] },
+      { request_id: plainMessageId, events: [plainMessageId] },
+    ]);
+  });
+
   test("redelivery of the same message is absorbed by the inbox (one debit)", async () => {
     const q = await isolatedQueues("redelivery");
     const w = await openWallet(h.app, "100.00");
@@ -162,6 +187,7 @@ describe("SQS consumer", () => {
     // Already submitted over HTTP with 10.00; the queue now carries the same key with 99.00.
     await h.app.submitWager.execute(wager(w, "BET", "10.00", { externalTransactionId: conflicting.externalTransactionId }), {
       source: "http",
+      requestId: uuid(),
       correlationId: uuid(),
     });
 
@@ -189,6 +215,7 @@ describe("SQS consumer", () => {
       uow: failingUnitOfWork(h.app.uow, "outbox.enqueue", new Error("simulated outage")),
       clock: h.app.clock,
       ids: h.app.ids,
+      intake: h.app.intake,
       retryPolicy: new ReferenceRetryPolicy(ReferenceRetryPolicy.defaults),
       recorder: new WagerDecisionRecorder(h.app.ids),
       metrics: h.metrics,

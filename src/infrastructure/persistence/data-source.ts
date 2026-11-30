@@ -3,8 +3,14 @@ import { ENTITY_SCHEMAS } from "./entities";
 import { CreateFinancialCore1764374400000 } from "./migrations/1764374400000-CreateFinancialCore";
 import { CreateMessaging1764374460000 } from "./migrations/1764374460000-CreateMessaging";
 import { AddIntegrityGuards1764374520000 } from "./migrations/1764374520000-AddIntegrityGuards";
+import { AddRequestTracking1764374580000 } from "./migrations/1764374580000-AddRequestTracking";
 
-export const MIGRATIONS = [CreateFinancialCore1764374400000, CreateMessaging1764374460000, AddIntegrityGuards1764374520000];
+export const MIGRATIONS = [
+  CreateFinancialCore1764374400000,
+  CreateMessaging1764374460000,
+  AddIntegrityGuards1764374520000,
+  AddRequestTracking1764374580000,
+];
 
 export interface DatabaseOptions {
   url: string;

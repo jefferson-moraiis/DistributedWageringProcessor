@@ -4,7 +4,7 @@ import { EventPublisher, PublishResult } from "../../src/application/ports";
 import { OutboxMessage } from "../../src/domain/messaging/outbox-message";
 import { SqsEventPublisher } from "../../src/infrastructure/messaging/sqs-event-publisher";
 import { JsonLogger } from "../../src/infrastructure/observability/logger";
-import { PgOutboxStore } from "../../src/infrastructure/persistence/background-stores";
+import { PgOutboxStore } from "../../src/infrastructure/persistence/stores";
 import { SystemClock } from "../../src/infrastructure/system";
 import { OutboxPublisherWorker } from "../../src/infrastructure/workers/outbox-publisher";
 import { Harness, startHarness, uuid } from "../support/harness";

@@ -18,7 +18,12 @@ export enum WagerTransactionKind {
 }
 
 export enum WagerTransactionStatus {
-  /** Accepted, not applied yet. Only ever exists inside the SQL transaction that decides it. */
+  /**
+   * Accepted, not applied yet. Persisted at intake, in its own commit, before
+   * the transaction is applied: a row that stays PENDING marks a request that
+   * was interrupted (crash, lost connection) and is visible until a retry with
+   * the same key or the stalled-transaction worker finishes it.
+   */
   Pending = "PENDING",
   /** Waiting for the referenced transaction to arrive. */
   PendingReference = "PENDING_REFERENCE",
@@ -88,6 +93,8 @@ export interface CreateWagerTransactionProps {
   money: Money;
   referenceExternalTransactionId?: string | undefined;
   createdAt: Date;
+  /** End-to-end id of the request that brought this transaction in (observability). */
+  requestId?: string | undefined;
 }
 
 export interface WagerTransactionState extends CreateWagerTransactionProps {
@@ -126,6 +133,8 @@ export class WagerTransaction {
     private _referenceAttempts: number,
     private _nextReferenceAttemptAt: Date | undefined,
     private _updatedAt: Date,
+    /** End-to-end id of the request that brought this transaction in. */
+    public readonly requestId: string | undefined,
   ) {}
 
   /** Born PENDING. Validates the reference requirement per kind. */
@@ -178,6 +187,7 @@ export class WagerTransaction {
     money: Money;
     payloadHash: string;
     at: Date;
+    requestId?: string | undefined;
   }): WagerTransaction {
     if (!props.money.isPositive()) {
       throw new InvalidWagerTransactionError("OPENING amount must be greater than zero");
@@ -199,6 +209,7 @@ export class WagerTransaction {
       status: WagerTransactionStatus.Pending,
       referenceAttempts: 0,
       updatedAt: props.at,
+      requestId: props.requestId,
     });
     tx.markProcessed(undefined, props.at, props.money);
     return tx;
@@ -295,6 +306,11 @@ export class WagerTransaction {
     return TERMINAL.has(this._status);
   }
 
+  /** Registered at intake but not applied yet (in flight, or interrupted). */
+  awaitsProcessing(): boolean {
+    return this._status === WagerTransactionStatus.Pending;
+  }
+
   affectsBalance(): boolean {
     return this.kind !== WagerTransactionKind.Loss;
   }
@@ -370,6 +386,7 @@ export class WagerTransaction {
       referenceAttempts: this._referenceAttempts,
       nextReferenceAttemptAt: this._nextReferenceAttemptAt,
       updatedAt: this._updatedAt,
+      requestId: this.requestId,
     };
   }
 
@@ -403,6 +420,7 @@ export class WagerTransaction {
       state.referenceAttempts,
       state.nextReferenceAttemptAt,
       state.updatedAt,
+      state.requestId,
     );
   }
 }

@@ -22,7 +22,7 @@ Isso sobe:
 - as migrations;
 - **3 instâncias** da aplicação atrás de um nginx em `http://localhost:3000`.
 
-Cada instância roda HTTP, consumer SQS, publisher do outbox e worker de pendências.
+Cada instância roda HTTP, consumer SQS, publisher do outbox, worker de pendências e worker de transações travadas.
 
 ```bash
 curl -s localhost:3000/health/ready
@@ -51,7 +51,7 @@ bun run dev                           # uma instância em :3000, com watch
 | `bun run typecheck` | `tsc` em modo estrito |
 | `bun run test:unit` | domínio (Money, Wallet, regras, transições), sem infraestrutura |
 | `bun run test:integration` | PostgreSQL e SQS reais: migrations, constraints, atomicidade, inbox, outbox, retry/DLQ, queda do banco, API HTTP |
-| `bun run test:concurrency` | processos reais: 50× a mesma aposta, 100 − 80 − 80, hot wallet, 3 instâncias, crash antes do ack, publisher morto, referências fora de ordem, restart do cluster |
+| `bun run test:concurrency` | processos reais: 50× a mesma aposta, 100 − 80 − 80, hot wallet, 3 instâncias, crash depois do intake, crash antes do ack, publisher morto, referências fora de ordem, restart do cluster |
 | `bun run test` | as três suítes, em sequência |
 | `bun run test:load` | teste de carga contra o compose (veja abaixo) |
 | `bun run migration:run` / `migration:revert` / `migration:show` | migrations versionadas e reversíveis |
@@ -67,6 +67,7 @@ Os testes de integração e de concorrência precisam de `docker compose up -d p
 | `GET` | `/wallets/:walletId/ledger?cursor=&limit=50` | ledger paginado (cursor opaco e estável) |
 | `POST` | `/wallets/:walletId/reconciliation` | saldo materializado × saldo reconstruído pelo ledger |
 | `POST` | `/wagering/transactions` | submete BET/WIN/LOSS/REFUND/ROLLBACK (header `Idempotency-Key` obrigatório) |
+| `GET` | `/wagering/transactions?requestId=` | o que uma requisição criou e em que status está (`PENDING` = recebida, ainda não aplicada) |
 | `GET` | `/wagering/transactions/:transactionId` | consulta por id interno |
 | `GET` | `/providers/:providerId/wagering/transactions/:externalTransactionId` | consulta pelo id do provedor |
 | `GET` | `/health/live`, `/health/ready` | liveness e readiness (PostgreSQL e SQS) |
@@ -85,6 +86,17 @@ curl -s localhost:3000/wagering/transactions \
        \"walletId\":\"$WALLET\",\"roundId\":\"round-987\",\"gameId\":\"fortune-chimp\",
        \"kind\":\"BET\",\"money\":{\"amount\":\"25.00\",\"currency\":\"BRL\"}}"
 # {"transactionId":"…","status":"PROCESSED","balance":{"amount":"975.00","currency":"BRL"},"idempotentReplay":false}
+```
+
+### Rastreio de requisições
+
+- **`requestId`:** toda resposta tem o header `X-Request-Id`. Ele nasce no nginx (ou vem do cliente) e é a chave da observabilidade: está em todas as linhas de log da requisição, gravado na transação, em todos os eventos que ela gera e nos workers que a concluem depois.
+- **`PENDING`:** a transação é gravada como `PENDING` assim que chega, antes de ser aplicada. Se o processo cair no meio, ela continua visível até ser concluída, seja por um reenvio com a mesma `Idempotency-Key`, seja pelo worker de transações travadas.
+
+```bash
+curl -si localhost:3000/wagering/transactions … | grep -i x-request-id   # x-request-id: 90c3a0af…
+curl -s "localhost:3000/wagering/transactions?requestId=90c3a0af…"         # status, requestId, …
+docker compose logs app lb | grep 90c3a0af…                                # nginx + todas as linhas da aplicação
 ```
 
 Status HTTP:
@@ -110,6 +122,7 @@ Publique em `wager-transactions.fifo` com `MessageGroupId = walletId`:
   "messageId": "msg-123",
   "type": "WagerTransactionRequested",
   "occurredAt": "2026-07-29T15:00:00.000Z",
+  "requestId": "opcional; sem ele, vale o messageId",
   "data": {
     "providerId": "provider-a", "externalTransactionId": "transaction-123",
     "idempotencyKey": "provider-a:transaction-123",
@@ -125,9 +138,10 @@ As mensagens que não podem ser processadas vão para `wager-transactions-dlq.fi
 
 Todas as variáveis têm default (`src/config.ts`), e o [`.env.example`](.env.example) lista as principais. Variáveis úteis:
 
-- `ENABLE_HTTP`, `ENABLE_SQS_CONSUMER`, `ENABLE_OUTBOX_PUBLISHER`, `ENABLE_PENDING_REFERENCE_WORKER`: papéis de cada instância;
+- `ENABLE_HTTP`, `ENABLE_SQS_CONSUMER`, `ENABLE_OUTBOX_PUBLISHER`, `ENABLE_PENDING_REFERENCE_WORKER`, `ENABLE_STALLED_TRANSACTION_WORKER`: papéis de cada instância;
 - `SQS_MAX_ATTEMPTS`: tentativas antes da DLQ;
 - `REFERENCE_RETRY_*`: backoff e TTL das referências fora de ordem;
+- `STALLED_TRANSACTION_AFTER_MS`: tempo depois do qual uma transação ainda `PENDING` é retomada (padrão 30 s);
 - `DB_LOCK_TIMEOUT_MS`.
 
 ## Teste de carga
@@ -153,39 +167,50 @@ No final, ele reconcilia **todas** as wallets usadas e falha se alguma divergir.
 **Ambiente:**
 
 - notebook Intel Core i5-1135G7 (4 núcleos / 8 threads), 16 GB, Ubuntu 26.04, Docker 29;
-- tudo na mesma máquina: 3 instâncias + nginx + PostgreSQL 16 + emulador SQS + o próprio gerador de carga;
+- tudo na mesma máquina: 3 instâncias + nginx + PostgreSQL 16 + emulador SQS + o próprio gerador de carga, com navegador aberto;
 - 32 usuários virtuais por 30 s, mix padrão.
 
 Rodei a carga com os dois emuladores suportados, com o stack zerado (`docker compose down -v`) antes de cada rodada.
 
 | | MiniStack (padrão) | LocalStack 4.12 |
 |---|---|---|
-| Vazão | 363 req/s (11 070 req) | 440 req/s (13 343 req) |
-| Latência, todas | p50 17,5 ms · p95 721 ms · p99 1 167 ms | p50 14,0 ms · p95 611 ms · p99 968 ms |
-| Latência, wallets frias | p50 15,9 ms · p95 30,6 ms · p99 92,9 ms | p50 12,6 ms · p95 24,7 ms · p99 58,3 ms |
-| Latência, wallet quente | p50 99,9 ms · p95 1 173 ms · p99 1 555 ms | p50 78,8 ms · p95 968 ms · p99 1 162 ms |
-| Status | 201: 9 957 · 200 (replay): 1 113 | 201: 12 021 · 200 (replay): 1 322 |
+| Vazão | 304 req/s (9 238 req) | 313 req/s (9 440 req) |
+| Latência, todas | p50 25,9 ms · p95 615 ms · p99 1 644 ms | p50 26,5 ms · p95 520 ms · p99 1 529 ms |
+| Latência, wallets frias | p50 23,6 ms · p95 43,4 ms · p99 88,4 ms | p50 24,2 ms · p95 50,3 ms · p99 142 ms |
+| Latência, wallet quente | p50 94,6 ms · p95 1 644 ms · p99 2 465 ms | p50 104 ms · p95 1 534 ms · p99 2 489 ms |
+| Status | 201: 8 315 · 200 (replay): 923 | 201: 8 473 · 200 (replay): 967 |
 | Taxa de erro (5xx + transporte) | 0,00% | 0,00% |
-| Esperas de lock (`contended`) | 2 311 | 2 810 |
-| Outbox lag (`published_at − occurred_at`) | p50 1,5 s · p95 15,5 s · p99 16,4 s · 8 236 pendentes 3 s após o fim | p50 191 ms · p95 743 ms · p99 1,1 s · 0 pendentes |
+| Esperas de lock (`contended`) | 1 960 | 1 978 |
+| Outbox lag (`published_at − occurred_at`) | p50 1,6 s · p95 12,3 s · p99 13,0 s · 5 480 pendentes 3 s após o fim | p50 219 ms · p95 690 ms · p99 1,7 s · 0 pendentes |
 | Invariante (reconciliação de todas as wallets) | 201/201 consistentes | 201/201 consistentes |
+
+**Custo do intake `PENDING`:** a versão anterior, sem intake, medida nas mesmas condições logo antes, fez 308 req/s, com p95 de 42 ms nas wallets frias, p50 de 130 ms e p95 de 1 375 ms na wallet quente. A primeira versão do intake era uma transação própria (BEGIN, SELECT, INSERT, COMMIT) e caiu para 244 req/s, por dois motivos:
+
+- **idas e voltas:** foram reduzidas a uma, com um único `INSERT … SELECT … WHERE EXISTS … ON CONFLICT DO NOTHING` em autocommit;
+- **lock:** a checagem de FK do intake (`FOR KEY SHARE` na wallet) esperava na fila do `FOR UPDATE` da wallet quente. O lock dos escritores passou a ser `FOR NO KEY UPDATE`, que continua serializando os escritores, mas não bloqueia a FK.
+
+Com isso a vazão voltou ao nível anterior (304 contra 308 req/s), e a mediana da wallet quente melhorou (95 ms contra 130 ms). A cauda da wallet quente ficou maior: p95 de 1,6 s contra 1,4 s. Os `KEY SHARE` do intake, concorrendo com o lock dos escritores na mesma linha, criam MultiXacts.
 
 **Análise:**
 
 - **Correção sob carga:** nenhuma resposta 5xx, nenhuma divergência entre saldo e ledger nas 201 wallets, e os replays (~10% do tráfego) voltaram com 200.
-- **A latência da carga toda é dominada pela wallet quente.** As wallets frias ficam com p95 de 25 a 30 ms. A wallet quente recebe 20% das requisições, que são serializadas pelo lock de linha: ela processa cerca de 70 a 90 transações por segundo, e as outras ~6 requisições em voo esperam na fila do lock (p95 perto de 1 s). É o custo esperado de garantir saldo não negativo sem lost update. As ~2 500 esperas de lock medidas são exatamente essa fila. Wallets diferentes não se afetam.
-- **Outbox lag:** com o MiniStack, o publish é limitado pelo emulador. Medi ~1,1 s por `SendMessageBatch` em fila FIFO sob carga, o que dá ~120 eventos/s para as 3 instâncias juntas, contra ~800 eventos/s produzidos. O backlog cresce durante a carga e drena depois, sem perda. Paralelizar o envio por agregado piorou (o emulador satura), por isso descartei a mudança. Com o LocalStack, o mesmo código publica com p95 abaixo de 1 s e sem backlog. Em SQS real, o limite seria o da própria AWS para FIFO (com high throughput), não o do relay.
-- **Limitação da medição:** gerador, banco, emulador e app dividem os mesmos 8 threads. Os números servem para comparar cenários, não como capacidade de produção.
+- **A latência da carga toda é dominada pela wallet quente.** As wallets frias ficam com p95 de 43 a 50 ms. A wallet quente recebe 20% das requisições, que são serializadas pelo lock de linha: as ~6 requisições em voo nela esperam na fila do lock. É o custo esperado de garantir saldo não negativo sem lost update. As ~2 000 esperas de lock medidas são exatamente essa fila. Wallets diferentes não se afetam.
+- **Outbox lag:** com o MiniStack, o publish é limitado pelo emulador. Medi ~1,1 s por `SendMessageBatch` em fila FIFO sob carga, o que dá ~120 eventos/s para as 3 instâncias juntas, contra ~550 eventos/s produzidos. O backlog cresce durante a carga e drena depois, sem perda. Paralelizar o envio por agregado piorou (o emulador satura), por isso descartei a mudança. Com o LocalStack, o mesmo código publica com p95 abaixo de 1 s e sem backlog. Em SQS real, o limite seria o da própria AWS para FIFO (com high throughput), não o do relay.
+- **Limitação da medição:** gerador, banco, emulador, app e navegador dividem os mesmos 8 threads, e duas rodadas seguidas variaram ~7%. Os números servem para comparar cenários, não como capacidade de produção.
 
 ## Estrutura
 
 ```
 src/
   domain/          Money, Wallet, WagerTransaction, WalletLedgerEntry, regras, eventos, inbox/outbox
-  application/     use cases, portas, erros, hash canônico
-  infrastructure/  TypeORM (schemas, migrations, repositórios, UoW), SQS, workers, logs, métricas
-  interface/       controllers HTTP, contratos zod, consumer SQS, guard de autenticação
-  app/             composition root e módulo Nest
+  application/     use cases (um por arquivo, cada um com sua interface), ports/ por assunto, readiness, erros
+  infrastructure/  TypeORM (schemas, migrations, repositórios, UoW), SQS, workers, health, logs, métricas, fault injection
+  interface/
+    contracts/     zod: validação, wallet, wager (mesmo parser para HTTP e SQS)
+    http/          common/ (request id, access log, erros), auth/, wallets/, wagering/, operations/, docs/
+                   — um controller por caso de uso, presenters separados
+    sqs/           consumer, parser da mensagem, classificador retry/DLQ, gateway SQS
+  app/             composition root, módulo Nest, tokens de injeção, ciclo de vida
 test/
   unit/            domínio
   integration/     PostgreSQL + SQS reais

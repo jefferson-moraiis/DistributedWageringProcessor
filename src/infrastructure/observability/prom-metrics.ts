@@ -20,6 +20,9 @@ export class PromMetrics implements Metrics {
   private readonly outboxPending: Gauge;
   private readonly outboxOldestAge: Gauge;
   private readonly pendingReferences: Counter;
+  private readonly stalledRecovered: Counter;
+  private readonly intakePending: Gauge;
+  private readonly intakeOldestAge: Gauge;
   private readonly reconciliations: Counter;
 
   constructor(defaultLabels: Record<string, string> = {}, collectDefaults = true) {
@@ -114,6 +117,21 @@ export class PromMetrics implements Metrics {
       labelNames: ["outcome"],
       registers,
     });
+    this.stalledRecovered = new Counter({
+      name: "wagering_stalled_transactions_recovered_total",
+      help: "Transactions left PENDING by an interrupted request and finished by the worker",
+      registers,
+    });
+    this.intakePending = new Gauge({
+      name: "wagering_transactions_pending",
+      help: "Transactions registered at intake (PENDING) and not applied yet",
+      registers,
+    });
+    this.intakeOldestAge = new Gauge({
+      name: "wagering_transactions_pending_oldest_age_seconds",
+      help: "Age of the oldest PENDING transaction (a growing value means requests are stalling)",
+      registers,
+    });
     this.reconciliations = new Counter({
       name: "wagering_reconciliations_total",
       help: "Wallet reconciliations by result",
@@ -162,6 +180,13 @@ export class PromMetrics implements Metrics {
   }
   pendingReference(outcome: string): void {
     this.pendingReferences.inc({ outcome });
+  }
+  stalledTransactionRecovered(): void {
+    this.stalledRecovered.inc();
+  }
+  pendingIntake(pending: number, oldestAgeSeconds: number): void {
+    this.intakePending.set(pending);
+    this.intakeOldestAge.set(oldestAgeSeconds);
   }
   reconciliation(consistent: boolean): void {
     this.reconciliations.inc({ result: consistent ? "consistent" : "divergent" });

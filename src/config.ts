@@ -49,14 +49,20 @@ const schema = z.object({
   REFERENCE_RETRY_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(10),
   REFERENCE_RETRY_TTL_MS: int(15 * 60_000),
 
+  /** A PENDING transaction older than this belongs to an interrupted request and is resumed. */
+  STALLED_TRANSACTION_AFTER_MS: int(30_000),
+  STALLED_TRANSACTION_POLL_INTERVAL_MS: int(5_000),
+  STALLED_TRANSACTION_BATCH_SIZE: z.coerce.number().int().min(1).default(50),
+
   ENABLE_HTTP: bool.default(true),
   ENABLE_SQS_CONSUMER: bool.default(true),
   ENABLE_OUTBOX_PUBLISHER: bool.default(true),
   ENABLE_PENDING_REFERENCE_WORKER: bool.default(true),
+  ENABLE_STALLED_TRANSACTION_WORKER: bool.default(true),
 
   /** Test-only crash points; ignored when NODE_ENV=production. */
   FAULT_INJECTION: z
-    .enum(["none", "crash-after-commit-before-ack", "crash-after-outbox-claim"])
+    .enum(["none", "crash-after-intake", "crash-after-commit-before-ack", "crash-after-outbox-claim"])
     .default("none"),
 });
 

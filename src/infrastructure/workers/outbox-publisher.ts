@@ -1,5 +1,6 @@
 import { Clock, EventPublisher, Logger, Metrics, OutboxStore } from "../../application/ports";
 import { OutboxBackoff } from "../../domain/messaging/outbox-message";
+import { BackgroundService } from "./background-service";
 import { PollingLoop } from "./polling-loop";
 
 export interface OutboxPublisherOptions {
@@ -8,8 +9,6 @@ export interface OutboxPublisherOptions {
   leaseMs: number;
   pollIntervalMs: number;
   backoff: OutboxBackoff;
-  /** Test hook: kill the process right after claiming (lease held, nothing published). */
-  crashAfterClaim?: boolean;
 }
 
 /**
@@ -23,7 +22,8 @@ export interface OutboxPublisherOptions {
  * - publish ok but mark fails: same as above;
  * - broker down: message rescheduled with exponential backoff, never dropped.
  */
-export class OutboxPublisherWorker {
+export class OutboxPublisherWorker implements BackgroundService {
+  readonly name = "outbox-publisher";
   private readonly loop: PollingLoop;
 
   constructor(
@@ -34,7 +34,7 @@ export class OutboxPublisherWorker {
     private readonly logger: Logger,
     private readonly options: OutboxPublisherOptions,
   ) {
-    this.loop = new PollingLoop("outbox-publisher", options.pollIntervalMs, () => this.publishBatch(), logger);
+    this.loop = new PollingLoop(this.name, options.pollIntervalMs, () => this.publishBatch(), logger);
   }
 
   start(): void {
@@ -48,10 +48,6 @@ export class OutboxPublisherWorker {
   /** One claim/publish/mark cycle. Public so tests can drive it deterministically. */
   async publishBatch(): Promise<{ busy: boolean; published: number }> {
     const claimed = await this.store.claimDue(this.options.instanceId, this.options.batchSize, this.options.leaseMs);
-    if (claimed.length && this.options.crashAfterClaim) {
-      this.logger.warn("fault injection: crashing after outbox claim", { claimed: claimed.length });
-      process.kill(process.pid, "SIGKILL");
-    }
     if (claimed.length) {
       const result = await this.publisher.publish(claimed);
       const now = this.clock.now();

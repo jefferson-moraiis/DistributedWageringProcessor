@@ -1,5 +1,5 @@
-import { FAILURE_CODES } from "../../domain/wagering/failure-code";
-import { EXTERNAL_KINDS, WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
+import { FAILURE_CODES } from "../../../domain/wagering/failure-code";
+import { EXTERNAL_KINDS, WagerTransactionStatus } from "../../../domain/wagering/wager-transaction";
 
 /**
  * OpenAPI 3.1 description of the HTTP API, served at GET /openapi.json and
@@ -27,7 +27,11 @@ const json = (schema: unknown, example?: unknown) => ({
 });
 const errorResponse = (description: string, code: string, retryable = false) => ({
   description,
-  content: json(ref("Error"), { error: { code, message: "…", retryable }, correlationId: "01a228cf-68b0-7639-9237-91c7b36c56c2" }),
+  content: json(ref("Error"), {
+    error: { code, message: "…", retryable },
+    requestId: "01a228cf-68b0-7639-9237-91c7b36c56c2",
+    correlationId: "01a228cf-68b0-7639-9237-91c7b36c56c2",
+  }),
 });
 const walletIdParam = {
   name: "walletId",
@@ -35,13 +39,23 @@ const walletIdParam = {
   required: true,
   schema: { type: "string", format: "uuid" },
 };
-const correlationHeader = {
-  name: "X-Correlation-Id",
-  in: "header",
-  required: false,
-  description: "Propagated to logs and events. Generated when absent and echoed in the response.",
-  schema: { type: "string", maxLength: 128 },
-};
+const traceHeaders = [
+  {
+    name: "X-Request-Id",
+    in: "header",
+    required: false,
+    description:
+      "End-to-end id of this request: in every log line, stored on the transaction and carried by every event it causes. Generated (UUIDv7) when absent and always echoed in the response.",
+    schema: { type: "string", maxLength: 128 },
+  },
+  {
+    name: "X-Correlation-Id",
+    in: "header",
+    required: false,
+    description: "Caller-level chain id, propagated to logs and events. Defaults to the request id; echoed in the response.",
+    schema: { type: "string", maxLength: 128 },
+  },
+];
 
 export const openApiDocument = {
   openapi: "3.1.0",
@@ -65,6 +79,8 @@ export const openApiDocument = {
       "| 500 | `FAILED` / unexpected | not with the same key |",
       "| 503 | transient infrastructure failure (`Retry-After`) | **yes, same Idempotency-Key** |",
       "",
+      "**Tracking a request.** Every response carries `X-Request-Id`. A transaction is stored as `PENDING` as soon as it is received, before it is applied; if the request is interrupted, it stays visible (`GET /wagering/transactions?requestId=…`) until a retry with the same `Idempotency-Key` or the stalled-transaction worker finishes it.",
+      "",
       "Authentication is not implemented.",
     ].join("\n"),
   },
@@ -81,7 +97,7 @@ export const openApiDocument = {
         summary: "Open a wallet",
         description:
           "A positive initial balance becomes an internal OPENING transaction with its CREDIT ledger entry, in the same SQL transaction. One wallet per (playerId, currency).",
-        parameters: [correlationHeader],
+        parameters: traceHeaders,
         requestBody: {
           required: true,
           content: json(ref("CreateWalletRequest"), {
@@ -140,6 +156,20 @@ export const openApiDocument = {
       },
     },
     "/wagering/transactions": {
+      get: {
+        tags: ["Wagering"],
+        summary: "Find the transactions created by a request",
+        description:
+          "Troubleshooting by request id (the `X-Request-Id` of the submission, or the SQS messageId). A `PENDING` item is a request that was received but not applied yet.",
+        parameters: [{ name: "requestId", in: "query", required: true, schema: { type: "string", maxLength: 128 } }],
+        responses: {
+          "200": {
+            description: "Matching transactions (empty when the request never got past validation)",
+            content: json({ type: "object", properties: { items: { type: "array", items: ref("Transaction") } } }),
+          },
+          "400": errorResponse("Missing or invalid requestId", "INVALID_PAYLOAD"),
+        },
+      },
       post: {
         tags: ["Wagering"],
         summary: "Submit a wager transaction",
@@ -162,7 +192,7 @@ export const openApiDocument = {
             schema: { type: "string", minLength: 1, maxLength: 255 },
             example: "provider-a:transaction-123",
           },
-          correlationHeader,
+          ...traceHeaders,
         ],
         requestBody: {
           required: true,
@@ -298,7 +328,12 @@ export const openApiDocument = {
         enum: Object.keys(FAILURE_CODES),
         description: "Stable, machine-readable reason. Values are only ever added, never renamed.",
       },
-      TransactionStatus: { type: "string", enum: Object.values(WagerTransactionStatus) },
+      TransactionStatus: {
+        type: "string",
+        enum: Object.values(WagerTransactionStatus),
+        description:
+          "PENDING: received, not applied yet · PENDING_REFERENCE: waiting for the referenced transaction · PROCESSED / REJECTED / FAILED: terminal",
+      },
       CreateWalletRequest: {
         type: "object",
         required: ["playerId", "initialBalance"],
@@ -385,6 +420,7 @@ export const openApiDocument = {
           referenceExternalTransactionId: { type: ["string", "null"] },
           referenceTransactionId: { type: ["string", "null"], format: "uuid" },
           balance: { anyOf: [ref("Money"), { type: "null" }] },
+          requestId: { type: ["string", "null"], description: "The request that brought the transaction in" },
           createdAt: { type: "string", format: "date-time" },
           processedAt: { type: ["string", "null"], format: "date-time" },
         },
@@ -419,6 +455,7 @@ export const openApiDocument = {
               details: {},
             },
           },
+          requestId: { type: "string", description: "Quote it when reporting a problem: it finds every log line of the request" },
           correlationId: { type: "string" },
         },
       },

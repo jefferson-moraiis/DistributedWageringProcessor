@@ -22,11 +22,16 @@ export interface ResolvePendingReferenceDeps {
  * the submit path (wallet row first, then the transaction row), so the two
  * can never deadlock each other.
  */
-export class ResolvePendingReferenceUseCase {
+export interface ResolvePendingReference {
+  execute(transactionId: string, requestId: string): Promise<ResolutionResult>;
+}
+
+export class ResolvePendingReferenceUseCase implements ResolvePendingReference {
   constructor(private readonly deps: ResolvePendingReferenceDeps) {}
 
-  async execute(transactionId: string, correlationId: string): Promise<ResolutionResult> {
-    const result = await retryOnConcurrencyConflict(() => this.attempt(transactionId, correlationId), {
+  /** `requestId`: the request that originally brought the transaction in, so its trace continues here. */
+  async execute(transactionId: string, requestId: string): Promise<ResolutionResult> {
+    const result = await retryOnConcurrencyConflict(() => this.attempt(transactionId, requestId), {
       operation: "resolve_pending_reference",
       maxAttempts: 3,
       metrics: this.deps.metrics,
@@ -37,7 +42,7 @@ export class ResolvePendingReferenceUseCase {
     return result;
   }
 
-  private attempt(transactionId: string, correlationId: string): Promise<ResolutionResult> {
+  private attempt(transactionId: string, requestId: string): Promise<ResolutionResult> {
     return this.deps.uow.run(async (scope) => {
       const peek = await scope.transactions.findById(transactionId);
       if (!peek || peek.status !== WagerTransactionStatus.PendingReference) return "skipped";
@@ -70,7 +75,7 @@ export class ResolvePendingReferenceUseCase {
         outcome,
         isNew: false,
         previousStatus: WagerTransactionStatus.PendingReference,
-        ctx: { source: "worker", correlationId, causationId: tx.id },
+        ctx: { source: "worker", requestId, correlationId: requestId, causationId: tx.id },
         at: now,
       });
 

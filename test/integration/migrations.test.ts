@@ -45,6 +45,7 @@ describe("migrations", () => {
       "CreateFinancialCore1764374400000",
       "CreateMessaging1764374460000",
       "AddIntegrityGuards1764374520000",
+      "AddRequestTracking1764374580000",
     ]);
     expect(await tables()).toEqual([
       "inbox_messages",
@@ -55,6 +56,10 @@ describe("migrations", () => {
       "wallets",
     ]);
     expect(await ds.showMigrations()).toBe(false);
+    const [column] = await ds.query(
+      `SELECT data_type FROM information_schema.columns WHERE table_name = 'wager_transactions' AND column_name = 'request_id'`,
+    );
+    expect(column).toEqual({ data_type: "character varying" });
 
     for (let i = 0; i < applied.length; i++) await ds.undoLastMigration({ transaction: "each" });
     expect(await tables()).toEqual(["schema_migrations"]);
@@ -64,7 +69,7 @@ describe("migrations", () => {
     expect(functions).toEqual([]);
 
     const reapplied = await ds.runMigrations({ transaction: "each" });
-    expect(reapplied).toHaveLength(3);
+    expect(reapplied).toHaveLength(applied.length);
     expect(await ds.showMigrations()).toBe(false);
   });
 });
