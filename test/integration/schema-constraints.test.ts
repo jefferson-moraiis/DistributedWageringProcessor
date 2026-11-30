@@ -95,7 +95,7 @@ describe("ledger", () => {
       [
         `UPDATE wallets SET balance = balance - 10, version = version + 1 WHERE id = '${wallet.id}'`,
         `INSERT INTO wallet_ledger_entries VALUES
-           ('${uuid()}', '${wallet.id}', '${betId}', 'DEBIT', 10, 'BRL', ${w.balance}, ${Number(w.balance) - 10}, ${w.version + 1}, now())`,
+           ('${uuid()}', '${wallet.id}', '${betId}', 'DEBIT', 10, 'BRL', ${w.balance}::numeric, ${w.balance}::numeric - 10, ${w.version + 1}, now())`,
       ],
       "23505",
       "le_transaction_wallet_uq",
@@ -110,7 +110,7 @@ describe("ledger", () => {
         `UPDATE wallets SET balance = balance - 1, version = version + 1 WHERE id = '${wallet.id}'`,
         `INSERT INTO wallet_ledger_entries VALUES
            ('${uuid()}', '${wallet.id}', '${rejected.result.transactionId}', 'DEBIT', 1, 'BRL',
-            ${w.balance}, ${Number(w.balance) - 1}, ${w.version + 1}, now())`,
+            ${w.balance}::numeric, ${w.balance}::numeric - 1, ${w.version + 1}, now())`,
       ],
       "23514",
     );

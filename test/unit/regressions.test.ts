@@ -168,3 +168,19 @@ describe("A4-F05: readiness answers with stable states, details only in the log"
     expect(logged.some((f) => String(f.error).includes("password authentication failed"))).toBe(true);
   });
 });
+
+describe("FIN-01: the load generator builds amounts without floating point", () => {
+  test("every amount is an exact 2-decimal string within the range, edges included", async () => {
+    const { formatCents, randomAmount } = await import("../../scripts/load-amounts");
+    expect(formatCents(100n)).toBe("1.00");
+    expect(formatCents(599n)).toBe("5.99");
+    expect(formatCents(5n)).toBe("0.05");
+    expect(randomAmount(100n, 600n, () => 0)).toBe("1.00");
+    expect(randomAmount(100n, 600n, () => 0.999999999)).toBe("6.00");
+    for (let i = 0; i < 2_000; i++) {
+      const amount = randomAmount(100n, 600n);
+      expect(amount).toMatch(/^[1-6]\.\d{2}$/);
+      expect(brl(amount).isPositive()).toBe(true);
+    }
+  });
+});

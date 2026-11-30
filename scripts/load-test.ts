@@ -19,6 +19,7 @@
  */
 import { hostname } from "node:os";
 import { Client } from "pg";
+import { randomAmount } from "./load-amounts";
 
 const BASE_URL = process.env.BASE_URL ?? "http://localhost:3000";
 const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/wagering";
@@ -119,7 +120,7 @@ async function main() {
             roundId: `round-${Math.floor(Math.random() * 1000)}`,
             gameId: "load-game",
             kind,
-            money: { amount: (1 + Math.floor(Math.random() * 500) / 100).toFixed(2), currency: "BRL" },
+            money: { amount: randomAmount(100n, 600n), currency: "BRL" },
           },
         };
         sent.push(request);
