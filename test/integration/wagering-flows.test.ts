@@ -355,6 +355,16 @@ describe("intake status (PENDING) and interrupted requests", () => {
 });
 
 describe("ledger read side", () => {
+  test("plain reads get a scope without writes or locks (SOL-08)", async () => {
+    await h.app.uow.read(async (scope) => {
+      expect(Object.keys(scope.wallets)).toEqual(["findById"]);
+      expect(Object.keys(scope.transactions).sort()).toEqual(["findByExternalId", "findById", "findByIdempotencyKey", "findByRequestId"]);
+      expect(Object.keys(scope.ledger)).toEqual(["page"]);
+      expect(scope).not.toHaveProperty("outbox");
+      expect(scope).not.toHaveProperty("inbox");
+    });
+  });
+
   test("cursor pagination is stable and covers every entry once", async () => {
     const w = await openWallet(h.app, "100.00");
     for (let i = 0; i < 7; i++) await submit(wager(w, "BET", "1.00"));

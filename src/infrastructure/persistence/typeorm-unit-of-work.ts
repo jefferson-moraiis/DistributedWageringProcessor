@@ -1,8 +1,8 @@
 import { DataSource } from "typeorm";
-import { Metrics, TransactionScope, UnitOfWork } from "../../application/ports";
+import { Metrics, ReadScope, TransactionScope, UnitOfWork } from "../../application/ports";
 import { ConcurrencyConflictError, TransientInfrastructureError } from "../../application/errors";
 import { translateDatabaseError } from "./pg-errors";
-import { transactionScope } from "./typeorm-repositories";
+import { readScope, transactionScope } from "./typeorm-repositories";
 
 /**
  * One SQL transaction per `run`, READ COMMITTED.
@@ -26,9 +26,9 @@ export class TypeOrmUnitOfWork implements UnitOfWork {
     }
   }
 
-  async read<T>(work: (scope: TransactionScope) => Promise<T>): Promise<T> {
+  async read<T>(work: (scope: ReadScope) => Promise<T>): Promise<T> {
     try {
-      return await work(transactionScope(this.dataSource.manager, this.metrics));
+      return await work(readScope(this.dataSource.manager, this.metrics));
     } catch (error) {
       throw this.translate(error);
     }

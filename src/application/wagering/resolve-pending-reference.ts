@@ -1,18 +1,16 @@
 import { ReferenceRetryPolicy } from "../../domain/wagering/reference-retry-policy";
-import { settleWagerTransaction } from "../../domain/wagering/wager-settlement";
 import { WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
-import { Clock, IdGenerator, Logger, Metrics, UnitOfWork } from "../ports";
+import { Clock, Logger, Metrics, UnitOfWork } from "../ports";
 import { retryOnConcurrencyConflict } from "../retry";
-import { WagerDecisionRecorder } from "./decision-recorder";
+import { WagerDecider } from "./wager-decider";
 
 export type ResolutionResult = "skipped" | "resolved" | "rejected" | "rescheduled";
 
 export interface ResolvePendingReferenceDeps {
   uow: UnitOfWork;
   clock: Clock;
-  ids: IdGenerator;
   retryPolicy: ReferenceRetryPolicy;
-  recorder: WagerDecisionRecorder;
+  decider: WagerDecider;
   metrics: Metrics;
   logger: Logger;
 }
@@ -52,29 +50,11 @@ export class ResolvePendingReferenceUseCase implements ResolvePendingReference {
       if (!wallet || !tx || tx.status !== WagerTransactionStatus.PendingReference) return "skipped";
 
       const now = this.deps.clock.now();
-      const reference = tx.referenceExternalTransactionId
-        ? await scope.transactions.findByExternalId(tx.providerId, tx.referenceExternalTransactionId)
-        : undefined;
-      const referenceAlreadyReversed = reference ? await scope.transactions.isReversed(reference.id) : false;
-
-      const expectedWalletVersion = wallet.version;
-      const outcome = settleWagerTransaction({
-        transaction: tx,
-        wallet,
-        reference,
-        referenceAlreadyReversed,
-        retry: this.deps.retryPolicy.next(tx.referenceAttempts, tx.createdAt, now),
-        ledgerEntryId: this.deps.ids.next(),
-        at: now,
-      });
-
-      await this.deps.recorder.record(scope, {
+      const outcome = await this.deps.decider.decide(scope, {
         tx,
         wallet,
-        expectedWalletVersion,
-        outcome,
+        retry: this.deps.retryPolicy.next(tx.referenceAttempts, tx.createdAt, now),
         isNew: false,
-        previousStatus: WagerTransactionStatus.PendingReference,
         ctx: { source: "worker", requestId, correlationId: requestId, causationId: tx.id },
         at: now,
       });

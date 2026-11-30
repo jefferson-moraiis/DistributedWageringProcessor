@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { ReceiveMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
-import { WagerDecisionRecorder } from "../../src/application/wagering/decision-recorder";
 import { SubmitWagerTransactionUseCase } from "../../src/application/wagering/submit-wager-transaction";
 import { ReferenceRetryPolicy } from "../../src/domain/wagering/reference-retry-policy";
 import { JsonLogger } from "../../src/infrastructure/observability/logger";
@@ -217,7 +216,7 @@ describe("SQS consumer", () => {
       ids: h.app.ids,
       intake: h.app.intake,
       retryPolicy: new ReferenceRetryPolicy(ReferenceRetryPolicy.defaults),
-      recorder: new WagerDecisionRecorder(h.app.ids),
+      decider: h.app.decider,
       metrics: h.metrics,
       logger: quietLogger(),
     });

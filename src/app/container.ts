@@ -4,6 +4,7 @@ import { ReadinessCheck } from "../application/health/readiness";
 import { Clock, IdGenerator, Logger, Metrics, OutboxStore, UnitOfWork } from "../application/ports";
 import { WageringQueries } from "../application/queries";
 import { WagerDecisionRecorder } from "../application/wagering/decision-recorder";
+import { WagerDecider } from "../application/wagering/wager-decider";
 import { RecordWagerFailureUseCase } from "../application/wagering/record-wager-failure";
 import { RecoverStalledTransactionUseCase } from "../application/wagering/recover-stalled-transaction";
 import { ResolvePendingReferenceUseCase } from "../application/wagering/resolve-pending-reference";
@@ -52,13 +53,13 @@ export function buildApplication(deps: ApplicationDeps) {
   const ids = deps.ids ?? new UuidV7Generator();
   const uow: UnitOfWork = new TypeOrmUnitOfWork(deps.dataSource, deps.metrics);
   const retryPolicy = new ReferenceRetryPolicy(deps.referenceRetry ?? ReferenceRetryPolicy.defaults);
-  const recorder = new WagerDecisionRecorder(ids);
+  const decider = new WagerDecider(ids, new WagerDecisionRecorder(ids));
   const common = { uow, clock, ids, metrics: deps.metrics, logger: deps.logger };
 
   let intake: WagerIntake = new PersistentWagerIntake({ store: new PgWagerIntakeStore(deps.dataSource), clock, ids });
   if (deps.faultInjection === "crash-after-intake") intake = new CrashAfterIntake(intake, deps.logger);
 
-  const submitWager = new SubmitWagerTransactionUseCase({ ...common, intake, retryPolicy, recorder });
+  const submitWager = new SubmitWagerTransactionUseCase({ ...common, intake, retryPolicy, decider });
 
   return {
     clock,
@@ -66,7 +67,8 @@ export function buildApplication(deps: ApplicationDeps) {
     uow,
     intake,
     submitWager,
-    resolvePendingReference: new ResolvePendingReferenceUseCase({ ...common, retryPolicy, recorder }),
+    decider,
+    resolvePendingReference: new ResolvePendingReferenceUseCase({ ...common, retryPolicy, decider }),
     recoverStalledTransaction: new RecoverStalledTransactionUseCase(uow, submitWager, deps.metrics, deps.logger),
     recordWagerFailure: new RecordWagerFailureUseCase(common),
     createWallet: new CreateWalletUseCase(common),

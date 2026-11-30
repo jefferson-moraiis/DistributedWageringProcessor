@@ -5,6 +5,7 @@ import {
   LedgerRepository,
   Metrics,
   OutboxRepository,
+  ReadScope,
   TransactionScope,
   WagerTransactionRepository,
   WalletRepository,
@@ -274,5 +275,22 @@ export function transactionScope(m: EntityManager, metrics: Metrics): Transactio
     ledger: new TypeOrmLedgerRepository(m),
     inbox: new TypeOrmInboxRepository(m),
     outbox: new TypeOrmOutboxRepository(m),
+  };
+}
+
+/** Only the lookups, bound to the manager: the object itself has no write methods to reach for. */
+export function readScope(m: EntityManager, metrics: Metrics): ReadScope {
+  const wallets = new TypeOrmWalletRepository(m, metrics);
+  const transactions = new TypeOrmWagerTransactionRepository(m);
+  const ledger = new TypeOrmLedgerRepository(m);
+  return {
+    wallets: { findById: (id) => wallets.findById(id) },
+    transactions: {
+      findById: (id) => transactions.findById(id),
+      findByIdempotencyKey: (key) => transactions.findByIdempotencyKey(key),
+      findByExternalId: (providerId, externalId) => transactions.findByExternalId(providerId, externalId),
+      findByRequestId: (requestId) => transactions.findByRequestId(requestId),
+    },
+    ledger: { page: (walletId, afterVersion, limit) => ledger.page(walletId, afterVersion, limit) },
   };
 }

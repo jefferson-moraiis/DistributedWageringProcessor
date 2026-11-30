@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { WagerDecisionRecorder } from "../../src/application/wagering/decision-recorder";
 import { SubmitWagerTransactionUseCase } from "../../src/application/wagering/submit-wager-transaction";
 import { ReferenceRetryPolicy } from "../../src/domain/wagering/reference-retry-policy";
 import { JsonLogger } from "../../src/infrastructure/observability/logger";
@@ -30,7 +29,7 @@ function submitWith(failOn: "outbox.enqueue" | "ledger.append") {
     ids: h.app.ids,
     intake: h.app.intake,
     retryPolicy: new ReferenceRetryPolicy(ReferenceRetryPolicy.defaults),
-    recorder: new WagerDecisionRecorder(h.app.ids),
+    decider: h.app.decider,
     metrics: h.metrics,
     logger: new JsonLogger({}, "error", () => undefined),
   });

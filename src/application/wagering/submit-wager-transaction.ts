@@ -3,13 +3,10 @@ import { OutboxMessage } from "../../domain/messaging/outbox-message";
 import { WagerTransactionRejected } from "../../domain/wagering/events";
 import { FailureCode } from "../../domain/wagering/failure-code";
 import { ReferenceRetryPolicy } from "../../domain/wagering/reference-retry-policy";
-import { settleWagerTransaction } from "../../domain/wagering/wager-settlement";
-import { WagerTransaction, WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
-import { Wallet } from "../../domain/wallet/wallet";
+import { WagerTransactionStatus } from "../../domain/wagering/wager-transaction";
 import { ExternalTransactionConflictError, IdempotencyConflictError, InboxPayloadConflictError } from "../errors";
 import { Clock, IdGenerator, Logger, Metrics, TransactionScope, UnitOfWork } from "../ports";
 import { retryOnConcurrencyConflict } from "../retry";
-import { WagerDecisionRecorder } from "./decision-recorder";
 import {
   computeWagerPayloadHash,
   eventContextFor,
@@ -21,6 +18,7 @@ import {
   WagerOutcome,
   WagerResult,
 } from "./wager-command";
+import { WagerDecider } from "./wager-decider";
 import { WagerIntake } from "./wager-intake";
 import { ObservedAttempt, WagerOutcomeObserver } from "./wager-outcome-observer";
 
@@ -35,7 +33,7 @@ export interface SubmitWagerDeps {
   ids: IdGenerator;
   intake: WagerIntake;
   retryPolicy: ReferenceRetryPolicy;
-  recorder: WagerDecisionRecorder;
+  decider: WagerDecider;
   metrics: Metrics;
   logger: Logger;
 }
@@ -117,43 +115,8 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
       // Normally the PENDING row from intake; a fresh one only if the wallet
       // appeared between intake and now.
       const tx = stored ?? newWagerTransaction(cmd, { id: this.deps.ids.next(), payloadHash, requestId: ctx.requestId, createdAt: now });
-      await this.apply(scope, tx, wallet, { isNew: !stored, ctx, now });
+      await this.deps.decider.decide(scope, { tx, wallet, retry: this.deps.retryPolicy.first(now), isNew: !stored, ctx, at: now });
       return { result: toWagerResult(tx, false), duplicateMessage: false, decided: true };
-    });
-  }
-
-  private async apply(
-    scope: TransactionScope,
-    tx: WagerTransaction,
-    wallet: Wallet,
-    opts: { isNew: boolean; ctx: ExecutionContext; now: Date },
-  ): Promise<void> {
-    const reference = tx.referenceExternalTransactionId
-      ? await scope.transactions.findByExternalId(tx.providerId, tx.referenceExternalTransactionId)
-      : undefined;
-    const referenceAlreadyReversed = reference ? await scope.transactions.isReversed(reference.id) : false;
-
-    const expectedWalletVersion = wallet.version;
-    const previousStatus = tx.status;
-    const outcome = settleWagerTransaction({
-      transaction: tx,
-      wallet,
-      reference,
-      referenceAlreadyReversed,
-      retry: this.deps.retryPolicy.first(opts.now),
-      ledgerEntryId: this.deps.ids.next(),
-      at: opts.now,
-    });
-
-    await this.deps.recorder.record(scope, {
-      tx,
-      wallet,
-      expectedWalletVersion,
-      outcome,
-      isNew: opts.isNew,
-      previousStatus,
-      ctx: opts.ctx,
-      at: opts.now,
     });
   }
 
