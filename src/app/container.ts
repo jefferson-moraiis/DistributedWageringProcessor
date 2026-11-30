@@ -1,19 +1,23 @@
 import { SQSClient } from "@aws-sdk/client-sqs";
 import { DataSource } from "typeorm";
 import { ReadinessCheck } from "../application/health/readiness";
-import { Clock, IdGenerator, Logger, Metrics, OutboxStore, UnitOfWork } from "../application/ports";
+import { AccessTokenVerifier, Clock, IdGenerator, Logger, Metrics, OutboxStore, UnitOfWork } from "../application/ports";
 import { WageringQueries } from "../application/queries";
 import { WagerDecisionRecorder } from "../application/wagering/decision-recorder";
 import { WagerDecider } from "../application/wagering/wager-decider";
 import { RecordWagerFailureUseCase } from "../application/wagering/record-wager-failure";
 import { RecoverStalledTransactionUseCase } from "../application/wagering/recover-stalled-transaction";
 import { ResolvePendingReferenceUseCase } from "../application/wagering/resolve-pending-reference";
+import { AuthorizingSubmitWagerTransaction, AuthorizingTransactionQueries } from "../application/wagering/authorized-wagering";
 import { SubmitWagerTransaction, SubmitWagerTransactionUseCase } from "../application/wagering/submit-wager-transaction";
 import { PersistentWagerIntake, WagerIntake } from "../application/wagering/wager-intake";
+import { AuthorizingCreateWallet, AuthorizingReconcileWallet, AuthorizingWalletQueries } from "../application/wallets/authorized-wallets";
 import { CreateWalletUseCase } from "../application/wallets/create-wallet";
 import { ReconcileWalletUseCase } from "../application/wallets/reconcile-wallet";
 import type { AppConfig } from "../config";
 import { ReferenceRetryPolicy, ReferenceRetryPolicyConfig } from "../domain/wagering/reference-retry-policy";
+import { JwtAccessTokenVerifier } from "../infrastructure/auth/jwt-access-token-verifier";
+import { RemoteKeySet } from "../infrastructure/auth/remote-key-set";
 import { CrashAfterCommit, CrashAfterIntake, CrashAfterOutboxClaim, FaultInjection } from "../infrastructure/fault-injection";
 import { PostgresHealthIndicator, SqsHealthIndicator } from "../infrastructure/health/indicators";
 import { createSqsClient, QueueUrls, resolveQueues } from "../infrastructure/messaging/sqs";
@@ -82,6 +86,39 @@ export function buildApplication(deps: ApplicationDeps) {
 
 export type Application = ReturnType<typeof buildApplication>;
 
+export function buildHttpOperations(app: Application) {
+  return {
+    createWallet: new AuthorizingCreateWallet(app.createWallet),
+    reconcileWallet: new AuthorizingReconcileWallet(app.reconcileWallet),
+    walletQueries: new AuthorizingWalletQueries(app.queries),
+    submitWager: new AuthorizingSubmitWagerTransaction(app.submitWager),
+    transactionQueries: new AuthorizingTransactionQueries(app.queries),
+  };
+}
+
+export type HttpOperations = ReturnType<typeof buildHttpOperations>;
+
+export function buildAccessTokenVerifier(config: AppConfig, metrics: PromMetrics, logger: Logger): AccessTokenVerifier {
+  const keys = new RemoteKeySet(
+    {
+      url: new URL(config.AUTH_JWKS_URI),
+      timeoutMs: config.AUTH_JWKS_TIMEOUT_MS,
+      maxAgeMs: config.AUTH_JWKS_MAX_AGE_MS,
+      cooldownMs: config.AUTH_JWKS_COOLDOWN_MS,
+      maxStaleMs: config.AUTH_JWKS_MAX_STALE_MS,
+    },
+    metrics,
+    logger,
+  );
+  return new JwtAccessTokenVerifier(keys, {
+    issuer: config.AUTH_ISSUER,
+    audience: config.AUTH_AUDIENCE,
+    algorithms: config.AUTH_ALGORITHMS,
+    clockToleranceSeconds: config.AUTH_CLOCK_TOLERANCE_SECONDS,
+    providerClaim: config.AUTH_PROVIDER_CLAIM,
+  });
+}
+
 export interface Container {
   config: AppConfig;
   logger: Logger;
@@ -90,6 +127,8 @@ export interface Container {
   sqs: SQSClient;
   queues: QueueUrls;
   app: Application;
+  http: HttpOperations;
+  accessTokenVerifier: AccessTokenVerifier;
   readiness: ReadinessCheck;
   lifecycle: ServiceLifecycle;
 }
@@ -147,7 +186,19 @@ export async function buildContainer(config: AppConfig, logger: Logger): Promise
   );
 
   const readiness = new ReadinessCheck([new PostgresHealthIndicator(dataSource), new SqsHealthIndicator(sqs, queues.wager)], logger);
-  return { config, logger, metrics, dataSource, sqs, queues, app, readiness, lifecycle };
+  return {
+    config,
+    logger,
+    metrics,
+    dataSource,
+    sqs,
+    queues,
+    app,
+    http: buildHttpOperations(app),
+    accessTokenVerifier: buildAccessTokenVerifier(config, metrics, logger),
+    readiness,
+    lifecycle,
+  };
 }
 
 /** Services that take in or resume work; stopped first on shutdown. */

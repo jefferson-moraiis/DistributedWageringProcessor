@@ -13,4 +13,6 @@ export const TOKENS = {
   metricsRegistry: Symbol("MetricsRegistry"),
   instanceId: Symbol("InstanceId"),
   lifecycle: Symbol("ServiceLifecycle"),
+  accessTokenVerifier: Symbol("AccessTokenVerifier"),
+  logger: Symbol("Logger"),
 } as const;

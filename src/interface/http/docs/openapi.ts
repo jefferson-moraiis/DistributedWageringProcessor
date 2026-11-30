@@ -1,3 +1,4 @@
+import { Permission } from "../../../application/auth/principal";
 import { FAILURE_CODES } from "../../../domain/wagering/failure-code";
 import { EXTERNAL_KINDS, WagerTransactionStatus } from "../../../domain/wagering/wager-transaction";
 
@@ -57,7 +58,56 @@ const traceHeaders = [
   },
 ];
 
-export const openApiDocument = {
+const OPERATION_SCOPES: Record<string, Record<string, readonly Permission[]>> = {
+  "/wallets": { post: [Permission.CreateWallets] },
+  "/wallets/{walletId}": { get: [Permission.ReadWallets] },
+  "/wallets/{walletId}/ledger": { get: [Permission.ReadWallets] },
+  "/wallets/{walletId}/reconciliation": { post: [Permission.ReconcileWallets] },
+  "/wagering/transactions": { get: [Permission.ReadOwnWagers, Permission.AuditWagers], post: [Permission.SubmitWagers] },
+  "/wagering/transactions/{transactionId}": { get: [Permission.ReadOwnWagers, Permission.AuditWagers] },
+  "/providers/{providerId}/wagering/transactions/{externalTransactionId}": { get: [Permission.ReadOwnWagers, Permission.AuditWagers] },
+  "/metrics": { get: [Permission.ReadMetrics] },
+};
+
+const authResponses = {
+  "401": errorResponse("Missing, malformed, expired or otherwise invalid access token", "INVALID_TOKEN"),
+  "403": errorResponse("The token lacks the scope, or the caller cannot act for this provider", "INSUFFICIENT_SCOPE"),
+};
+
+function secured<T extends { paths: Record<string, Record<string, { responses: Record<string, unknown>; description?: string }>> }>(doc: T): T {
+  for (const [path, operations] of Object.entries(doc.paths)) {
+    for (const [method, operation] of Object.entries(operations)) {
+      const scopes = OPERATION_SCOPES[path]?.[method];
+      const target = operation as Record<string, unknown> & { responses: Record<string, unknown> };
+      if (!scopes) {
+        target.security = [];
+        continue;
+      }
+      target.security = scopes.map((scope) => ({ clientCredentials: [scope] }));
+      const note = scopes.length > 1 ? `Requires one of: ${scopes.map((s) => `\`${s}\``).join(", ")}.` : `Requires \`${scopes[0]}\`.`;
+      target.description = target.description ? `${target.description}\n\n${note}` : note;
+      target.responses = {
+        ...target.responses,
+        ...authResponses,
+        ...(target.responses["503"] ? {} : { "503": errorResponse("Signing keys cannot be fetched right now", "AUTH_UNAVAILABLE", true) }),
+      };
+    }
+  }
+  return doc;
+}
+
+const scopeDescriptions: Record<Permission, string> = {
+  [Permission.SubmitWagers]: "Submit wager transactions as the provider in the token",
+  [Permission.ReadOwnWagers]: "Read the provider's own wager transactions",
+  [Permission.AuditWagers]: "Read wager transactions of every provider",
+  [Permission.CreateWallets]: "Open wallets",
+  [Permission.FundOpeningBalance]: "Open wallets with a positive initial balance (with wallets:create)",
+  [Permission.ReadWallets]: "Read wallets and ledgers",
+  [Permission.ReconcileWallets]: "Reconcile wallets against their ledgers",
+  [Permission.ReadMetrics]: "Scrape Prometheus metrics",
+};
+
+export const openApiDocument = secured({
   openapi: "3.1.0",
   info: {
     title: "Distributed Wagering Processor",
@@ -81,14 +131,14 @@ export const openApiDocument = {
       "",
       "**Tracking a request.** Every response carries `X-Request-Id`. A transaction is stored as `PENDING` as soon as it is received, before it is applied; if the request is interrupted, it stays visible (`GET /wagering/transactions?requestId=…`) until a retry with the same `Idempotency-Key` or the stalled-transaction worker finishes it.",
       "",
-      "Authentication is not implemented.",
+      "**Authentication.** Business endpoints take an OAuth 2.0 access token (`Authorization: Bearer …`) issued by the identity provider with the client credentials grant. Each operation lists the scope it needs; a provider acts only as the `providerId` in its token. `/health/*`, `/docs` and `/openapi.json` are open. 401 = missing or invalid token, 403 = valid token without permission for this operation or resource, 503 `AUTH_UNAVAILABLE` = signing keys cannot be fetched right now (retry).",
     ].join("\n"),
   },
   servers: [{ url: "/", description: "This instance (or the nginx load balancer)" }],
   tags: [
     { name: "Wallets", description: "Wallets, ledger and reconciliation" },
     { name: "Wagering", description: "Submitting and querying wager transactions" },
-    { name: "Operations", description: "Health checks and metrics (unauthenticated)" },
+    { name: "Operations", description: "Health checks (open) and metrics (metrics:read)" },
   ],
   paths: {
     "/wallets": {
@@ -96,7 +146,7 @@ export const openApiDocument = {
         tags: ["Wallets"],
         summary: "Open a wallet",
         description:
-          "A positive initial balance becomes an internal OPENING transaction with its CREDIT ledger entry, in the same SQL transaction. One wallet per (playerId, currency).",
+          "A positive initial balance becomes an internal OPENING transaction with its CREDIT ledger entry, in the same SQL transaction. One wallet per (playerId, currency). A positive initial balance also requires `wallets:fund`.",
         parameters: traceHeaders,
         requestBody: {
           required: true,
@@ -321,6 +371,18 @@ export const openApiDocument = {
     },
   },
   components: {
+    securitySchemes: {
+      clientCredentials: {
+        type: "oauth2",
+        description: "Access token from the identity provider (Keycloak realm `wagering` in the local compose).",
+        flows: {
+          clientCredentials: {
+            tokenUrl: "http://127.0.0.1:8080/realms/wagering/protocol/openid-connect/token",
+            scopes: scopeDescriptions,
+          },
+        },
+      },
+    },
     schemas: {
       Money: money,
       FailureCode: {
@@ -461,4 +523,4 @@ export const openApiDocument = {
       },
     },
   },
-} as const;
+});

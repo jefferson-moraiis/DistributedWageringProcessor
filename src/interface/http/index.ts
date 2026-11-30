@@ -1,5 +1,5 @@
 import type { INestApplication } from "@nestjs/common";
-import type { Logger } from "../../application/ports";
+import type { AuthMetrics, Logger } from "../../application/ports";
 import { accessLogMiddleware } from "./common/access-log.middleware";
 import { HttpErrorFilter } from "./common/http-error.filter";
 import { requestContextMiddleware } from "./common/request-context";
@@ -28,9 +28,14 @@ export const OPERATIONS_CONTROLLERS = [HealthController, MetricsController];
  * HTTP pipeline, in order: request ids + log context, access log, error
  * filter, API reference.
  */
-export function configureHttpPipeline(app: INestApplication, logger: Logger, options: { apiReference: boolean }): void {
+export function configureHttpPipeline(
+  app: INestApplication,
+  logger: Logger,
+  authMetrics: AuthMetrics,
+  options: { apiReference: boolean },
+): void {
   app.use(requestContextMiddleware);
   app.use(accessLogMiddleware(logger));
-  app.useGlobalFilters(new HttpErrorFilter(logger));
+  app.useGlobalFilters(new HttpErrorFilter(logger, authMetrics));
   if (options.apiReference) mountApiReference(app);
 }

@@ -49,6 +49,15 @@ const REDACTED_KEYS = new Set([
   "password",
   "token",
   "secret",
+  "accessToken",
+  "access_token",
+  "clientSecret",
+  "client_secret",
+  "idToken",
+  "id_token",
+  "refreshToken",
+  "refresh_token",
+  "cookie",
 ]);
 
 const MAX_DEPTH = 4;

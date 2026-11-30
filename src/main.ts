@@ -13,7 +13,7 @@ async function bootstrap(): Promise<void> {
 
   const app = await NestFactory.create(AppModule.register(container), { logger, bufferLogs: false });
   app.enableShutdownHooks(["SIGTERM", "SIGINT"]);
-  configureHttpPipeline(app, logger, { apiReference: config.ENABLE_HTTP });
+  configureHttpPipeline(app, logger, container.metrics, { apiReference: config.ENABLE_HTTP });
 
   if (config.ENABLE_HTTP) {
     await app.listen(config.PORT, "0.0.0.0");

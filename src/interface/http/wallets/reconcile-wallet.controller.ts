@@ -1,17 +1,19 @@
-import { Controller, HttpCode, Inject, Param, Post, UseGuards } from "@nestjs/common";
-import type { ReconcileWallet } from "../../../application/wallets/reconcile-wallet";
+import { Controller, HttpCode, Inject, Param, Post } from "@nestjs/common";
+import { Permission } from "../../../application/auth/principal";
+import type { Principal } from "../../../application/auth/principal";
+import type { AuthorizedReconcileWallet } from "../../../application/wallets/authorized-wallets";
 import { TOKENS } from "../../../app/tokens";
 import { parse, uuidParam } from "../../contracts/validation";
-import { ProviderAuthGuard } from "../auth/provider-auth.guard";
+import { CurrentPrincipal, RequireAnyPermission } from "../auth/access-rule";
 
 @Controller("wallets")
-@UseGuards(ProviderAuthGuard)
 export class ReconcileWalletController {
-  constructor(@Inject(TOKENS.reconcileWallet) private readonly reconcileWallet: ReconcileWallet) {}
+  constructor(@Inject(TOKENS.reconcileWallet) private readonly reconcileWallet: AuthorizedReconcileWallet) {}
 
   @Post(":walletId/reconciliation")
   @HttpCode(200)
-  async reconcile(@Param("walletId") walletId: string) {
-    return this.reconcileWallet.execute(parse(uuidParam, walletId, "walletId"));
+  @RequireAnyPermission(Permission.ReconcileWallets)
+  async reconcile(@Param("walletId") walletId: string, @CurrentPrincipal() principal: Principal) {
+    return this.reconcileWallet.execute(principal, parse(uuidParam, walletId, "walletId"));
   }
 }

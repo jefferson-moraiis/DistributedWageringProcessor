@@ -1,3 +1,5 @@
+import { ServiceIdentity, testIdentityProvider } from "./identity";
+
 export interface ApiResponse<T = Record<string, unknown>> {
   status: number;
   body: T;
@@ -23,6 +25,29 @@ export interface WalletRef {
 
 const uuid = () => Bun.randomUUIDv7();
 
+export type Caller = { provider: string } | { service: ServiceIdentity } | "anonymous";
+
+export function callerFor(method: string, path: string, body: unknown): Caller {
+  const route = path.split("?")[0]!;
+  if (route.startsWith("/health") || route.startsWith("/docs") || route === "/openapi.json") return "anonymous";
+  if (route === "/metrics") return { service: "metrics-scraper" };
+  if (route.startsWith("/wallets")) return { service: route.endsWith("/reconciliation") ? "finance-ops" : "wallet-platform" };
+  const byProvider = /^\/providers\/([^/]+)\//.exec(route);
+  if (byProvider) return { provider: decodeURIComponent(byProvider[1]!) };
+  if (method === "POST" && route === "/wagering/transactions") {
+    const providerId = (body as { providerId?: unknown } | undefined)?.providerId;
+    return { provider: typeof providerId === "string" && providerId ? providerId : "provider-a" };
+  }
+  return { service: "finance-ops" };
+}
+
+export async function bearerFor(caller: Caller): Promise<Record<string, string>> {
+  if (caller === "anonymous") return {};
+  const idp = await testIdentityProvider();
+  const token = "provider" in caller ? await idp.provider(caller.provider) : await idp.service(caller.service);
+  return { authorization: `Bearer ${token}` };
+}
+
 /** Thin HTTP client over one or more instances (round-robin). */
 export class Api {
   private next = 0;
@@ -42,9 +67,13 @@ export class Api {
     headers: Record<string, string> = {},
     baseUrl = this.base(),
   ): Promise<ApiResponse<T>> {
+    const explicit = Object.keys(headers).find((h) => h.toLowerCase() === "authorization");
+    const auth = explicit === undefined ? await bearerFor(callerFor(method, path, body)) : {};
+    const sent: Record<string, string> = { "content-type": "application/json", ...auth, ...headers };
+    if (explicit !== undefined && headers[explicit] === "") delete sent[explicit];
     const res = await fetch(`${baseUrl}${path}`, {
       method,
-      headers: { "content-type": "application/json", ...headers },
+      headers: sent,
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
     });
     const text = await res.text();

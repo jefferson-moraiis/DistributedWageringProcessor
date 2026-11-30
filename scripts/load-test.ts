@@ -20,6 +20,7 @@
 import { hostname } from "node:os";
 import { Client } from "pg";
 import { randomAmount } from "./load-amounts";
+import { realmUrl, TokenCache } from "./local-auth";
 
 const BASE_URL = process.env.BASE_URL ?? "http://localhost:3000";
 const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/wagering";
@@ -28,6 +29,9 @@ const CONCURRENCY = Number(process.env.CONCURRENCY ?? 32);
 const WALLETS = Number(process.env.WALLETS ?? 200);
 const HOT_SHARE = Number(process.env.HOT_SHARE ?? 0.2);
 const REPLAY_SHARE = Number(process.env.REPLAY_SHARE ?? 0.1);
+const PROVIDERS = (process.env.LOAD_PROVIDERS ?? "provider-a,provider-b").split(",").filter(Boolean);
+const tokens = new TokenCache();
+const bearer = async (clientId: string) => ({ authorization: `Bearer ${await tokens.get(clientId)}` });
 
 interface Wallet {
   id: string;
@@ -37,15 +41,16 @@ interface Sent {
   body: Record<string, unknown>;
   key: string;
   hot: boolean;
+  provider: string;
 }
 
 const uuid = () => Bun.randomUUIDv7();
 const pick = <T>(xs: T[]): T => xs[Math.floor(Math.random() * xs.length)]!;
 
-async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
+async function post(path: string, body: unknown, clientId: string, headers: Record<string, string> = {}) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json", ...(await bearer(clientId)), ...headers },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
@@ -53,7 +58,7 @@ async function post(path: string, body: unknown, headers: Record<string, string>
 
 async function createWallet(amount: string): Promise<Wallet> {
   const playerId = uuid();
-  const res = await post("/wallets", { playerId, initialBalance: { amount, currency: "BRL" } });
+  const res = await post("/wallets", { playerId, initialBalance: { amount, currency: "BRL" } }, "wallet-platform");
   if (res.status !== 201) throw new Error(`wallet creation failed: ${res.status} ${JSON.stringify(res.body)}`);
   return { id: res.body.id as string, playerId };
 }
@@ -67,7 +72,7 @@ function percentile(sorted: number[], p: number): number {
 async function clusterCounter(name: string, labelFilter: string): Promise<number> {
   const perInstance = new Map<string, number>();
   for (let i = 0; i < 20; i++) {
-    const text = await (await fetch(`${BASE_URL}/metrics`)).text();
+    const text = await (await fetch(`${BASE_URL}/metrics`, { headers: await bearer("metrics-scraper") })).text();
     for (const line of text.split("\n")) {
       if (!line.startsWith(`${name}{`) || !line.includes(labelFilter)) continue;
       const instance = /instance="([^"]+)"/.exec(line)?.[1] ?? "?";
@@ -81,6 +86,9 @@ async function clusterCounter(name: string, labelFilter: string): Promise<number
 async function main() {
   const ready = await fetch(`${BASE_URL}/health/ready`).catch(() => undefined);
   if (!ready?.ok) throw new Error(`${BASE_URL} is not ready — start it with: docker compose up -d --build`);
+  await Promise.all(["wallet-platform", "finance-ops", "metrics-scraper", ...PROVIDERS].map((c) => tokens.get(c))).catch((error) => {
+    throw new Error(`cannot get access tokens from ${realmUrl()} (${error instanceof Error ? error.message : error})`);
+  });
 
   console.log(`setting up ${WALLETS} wallets + 1 hot wallet...`);
   const wallets: Wallet[] = [];
@@ -109,11 +117,13 @@ async function main() {
         const w = isHot ? hot : pick(wallets);
         const externalTransactionId = `load-${uuid()}`;
         const kind = Math.random() < 0.8 ? "BET" : "WIN";
+        const provider = pick(PROVIDERS);
         request = {
           hot: isHot,
-          key: `load:${externalTransactionId}`,
+          provider,
+          key: `${provider}:${externalTransactionId}`,
           body: {
-            providerId: "load",
+            providerId: provider,
             externalTransactionId,
             playerId: w.playerId,
             walletId: w.id,
@@ -129,7 +139,7 @@ async function main() {
       try {
         const res = await fetch(`${BASE_URL}/wagering/transactions`, {
           method: "POST",
-          headers: { "content-type": "application/json", "Idempotency-Key": request.key },
+          headers: { "content-type": "application/json", "Idempotency-Key": request.key, ...(await bearer(request.provider)) },
           body: JSON.stringify(request.body),
         });
         await res.arrayBuffer();
@@ -168,7 +178,7 @@ async function main() {
   console.log("verifying ledger invariant on every wallet...");
   let inconsistent = 0;
   for (const w of [hot, ...wallets]) {
-    const res = await post(`/wallets/${w.id}/reconciliation`, {});
+    const res = await post(`/wallets/${w.id}/reconciliation`, {}, "finance-ops");
     if (res.body.consistent !== true) inconsistent += 1;
   }
 
@@ -190,6 +200,7 @@ async function main() {
 | Host | ${hostname()} · ${navigator.hardwareConcurrency} CPUs · Bun ${Bun.version} |
 | Target | ${BASE_URL} |
 | Load | ${CONCURRENCY} closed-loop virtual users, ${DURATION_S}s, ${WALLETS} cold wallets + 1 hot (${HOT_SHARE * 100}% of traffic), ${REPLAY_SHARE * 100}% replays |
+| Auth | OAuth2 client credentials from ${realmUrl()}; providers ${PROVIDERS.join(", ")}; ${tokens.issued} access tokens issued in the whole run, reused while valid |
 | Requests | ${total} in ${elapsedS.toFixed(1)}s → **${(latencies.length / elapsedS).toFixed(0)} req/s** |
 | Latency (all) | p50 ${ms(percentile(sorted, 50))} · p95 ${ms(percentile(sorted, 95))} · p99 ${ms(percentile(sorted, 99))} · max ${ms(sorted.at(-1) ?? 0)} |
 | Latency (cold wallets) | ${split(sortedCold)} (${sortedCold.length} req) |

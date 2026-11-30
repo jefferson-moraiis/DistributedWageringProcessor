@@ -146,3 +146,51 @@ export class IntegrityViolationError extends ApplicationError {
     super(message);
   }
 }
+
+export type AuthenticationFailure = "missing_token" | "malformed_token" | "invalid_token";
+
+export class AuthenticationError extends ApplicationError {
+  readonly code: "UNAUTHENTICATED" | "INVALID_TOKEN";
+  readonly retryable = false;
+
+  constructor(
+    readonly reason: AuthenticationFailure,
+    readonly detail?: string,
+  ) {
+    super(reason === "missing_token" ? "a bearer access token is required" : "the access token is invalid or expired");
+    this.code = reason === "missing_token" ? "UNAUTHENTICATED" : "INVALID_TOKEN";
+  }
+}
+
+export type AccessDenial = "insufficient_scope" | "provider_mismatch" | "no_access_rule";
+
+export class AccessDeniedError extends ApplicationError {
+  readonly code: "INSUFFICIENT_SCOPE" | "PROVIDER_MISMATCH" | "ACCESS_DENIED";
+  readonly retryable = false;
+
+  constructor(
+    readonly reason: AccessDenial,
+    readonly requiredPermissions: readonly string[] = [],
+  ) {
+    super(
+      reason === "insufficient_scope"
+        ? "the access token lacks the permission this operation requires"
+        : reason === "provider_mismatch"
+          ? "the authenticated identity cannot act for this provider"
+          : "access denied",
+    );
+    this.code = reason === "insufficient_scope" ? "INSUFFICIENT_SCOPE" : reason === "provider_mismatch" ? "PROVIDER_MISMATCH" : "ACCESS_DENIED";
+  }
+}
+
+export class IdentityProviderUnavailableError extends ApplicationError {
+  readonly code = "AUTH_UNAVAILABLE";
+  readonly retryable = true;
+
+  constructor(
+    readonly detail: string,
+    override readonly cause?: unknown,
+  ) {
+    super("access tokens cannot be verified right now");
+  }
+}

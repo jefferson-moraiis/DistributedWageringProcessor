@@ -1,6 +1,8 @@
 import { mkdirSync } from "node:fs";
 import type { Subprocess } from "bun";
+import { bearerFor } from "./api";
 import { LOG_DIR, ROOT, TEST_ENV } from "./env";
+import { testIdentityProvider } from "./identity";
 
 export interface Instance {
   name: string;
@@ -60,9 +62,10 @@ export async function startInstance(name: string, env: Record<string, string> = 
   mkdirSync(LOG_DIR, { recursive: true });
   const port = await freePort();
   const logFile = `${LOG_DIR}/${name}-${Date.now()}.log`;
+  const identity = (await testIdentityProvider()).env();
   const proc = Bun.spawn(["bun", "src/main.ts"], {
     cwd: ROOT,
-    env: { ...process.env, ...FAST_ENV, PORT: String(port), INSTANCE_ID: name, ...env },
+    env: { ...process.env, ...FAST_ENV, ...identity, PORT: String(port), INSTANCE_ID: name, ...env },
     stdout: Bun.file(logFile),
     stderr: Bun.file(`${logFile}.err`),
   });
@@ -95,7 +98,7 @@ export async function startInstance(name: string, env: Record<string, string> = 
       return exited;
     },
     async metric(metric, labels = {}) {
-      const text = await (await fetch(`${url}/metrics`)).text();
+      const text = await (await fetch(`${url}/metrics`, { headers: await bearerFor({ service: "metrics-scraper" }) })).text();
       let total = 0;
       for (const line of text.split("\n")) {
         if (!line.startsWith(`${metric}{`) && !line.startsWith(`${metric} `)) continue;

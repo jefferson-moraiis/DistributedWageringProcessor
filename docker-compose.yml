@@ -21,6 +21,9 @@ x-app-env: &app-env
   AWS_ACCESS_KEY_ID: test
   AWS_SECRET_ACCESS_KEY: test
   SQS_AUTO_CREATE_QUEUES: "true"
+  AUTH_ISSUER: http://127.0.0.1:${KEYCLOAK_PORT:-8080}/realms/wagering
+  AUTH_JWKS_URI: http://keycloak:8080/realms/wagering/protocol/openid-connect/certs
+  AUTH_AUDIENCE: wagering-api
 
 services:
   postgres:
@@ -58,6 +61,37 @@ services:
       timeout: 3s
       retries: 60
 
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.1
+    command:
+      - start-dev
+      - --import-realm
+      - --http-port=8080
+      - --health-enabled=true
+      - --hostname=http://127.0.0.1:${KEYCLOAK_PORT:-8080}
+      - --hostname-backchannel-dynamic=true
+    environment:
+      PROVIDER_A_CLIENT_SECRET: ${PROVIDER_A_CLIENT_SECRET:-local-dev-only-provider-a}
+      PROVIDER_B_CLIENT_SECRET: ${PROVIDER_B_CLIENT_SECRET:-local-dev-only-provider-b}
+      WALLET_PLATFORM_CLIENT_SECRET: ${WALLET_PLATFORM_CLIENT_SECRET:-local-dev-only-wallet-platform}
+      FINANCE_OPS_CLIENT_SECRET: ${FINANCE_OPS_CLIENT_SECRET:-local-dev-only-finance-ops}
+      METRICS_SCRAPER_CLIENT_SECRET: ${METRICS_SCRAPER_CLIENT_SECRET:-local-dev-only-metrics-scraper}
+    volumes:
+      - ./infra/keycloak/wagering-realm.json:/opt/keycloak/data/import/wagering-realm.json:ro
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+          grep -q '"status": "UP"' <&3
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+
   migrate:
     build: .
     command: ["sh", "-c", "bun scripts/migrate.ts run && bun scripts/migrate.ts grant"]
@@ -83,6 +117,8 @@ services:
       migrate:
         condition: service_completed_successfully
       sqs:
+        condition: service_healthy
+      keycloak:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "bun", "-e", "const r = await fetch('http://localhost:3000/health/ready'); process.exit(r.ok ? 0 : 1)"]

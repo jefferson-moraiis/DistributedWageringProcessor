@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 import { z } from "zod";
+import { SUPPORTED_ALGORITHMS } from "./infrastructure/auth/jwt-access-token-verifier";
 
 const bool = z
   .enum(["true", "false", "1", "0"])
@@ -54,6 +55,21 @@ const schema = z.object({
   STALLED_TRANSACTION_POLL_INTERVAL_MS: int(5_000),
   STALLED_TRANSACTION_BATCH_SIZE: z.coerce.number().int().min(1).default(50),
 
+  AUTH_ISSUER: z.url({ protocol: /^https?$/ }).default("http://127.0.0.1:8080/realms/wagering"),
+  AUTH_AUDIENCE: z.string().min(1).default("wagering-api"),
+  AUTH_JWKS_URI: z.url({ protocol: /^https?$/ }).default("http://127.0.0.1:8080/realms/wagering/protocol/openid-connect/certs"),
+  AUTH_ALGORITHMS: z
+    .string()
+    .default("RS256")
+    .transform((v) => v.split(",").map((a) => a.trim()).filter(Boolean))
+    .pipe(z.array(z.enum(SUPPORTED_ALGORITHMS)).min(1)),
+  AUTH_PROVIDER_CLAIM: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/).default("provider_id"),
+  AUTH_CLOCK_TOLERANCE_SECONDS: z.coerce.number().int().min(0).max(60).default(5),
+  AUTH_JWKS_TIMEOUT_MS: z.coerce.number().int().min(100).default(2_000),
+  AUTH_JWKS_MAX_AGE_MS: z.coerce.number().int().min(1_000).default(300_000),
+  AUTH_JWKS_COOLDOWN_MS: z.coerce.number().int().min(0).default(10_000),
+  AUTH_JWKS_MAX_STALE_MS: z.coerce.number().int().min(0).default(900_000),
+
   ENABLE_HTTP: bool.default(true),
   ENABLE_SQS_CONSUMER: bool.default(true),
   ENABLE_OUTBOX_PUBLISHER: bool.default(true),
@@ -75,6 +91,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new Error(`invalid configuration: ${problems}`);
   }
   const c = parsed.data;
+  if (c.AUTH_JWKS_MAX_AGE_MS < c.AUTH_JWKS_COOLDOWN_MS) {
+    throw new Error("invalid configuration: AUTH_JWKS_MAX_AGE_MS must not be shorter than AUTH_JWKS_COOLDOWN_MS");
+  }
   return {
     ...c,
     INSTANCE_ID: c.INSTANCE_ID ?? `${hostname()}-${process.pid}`,

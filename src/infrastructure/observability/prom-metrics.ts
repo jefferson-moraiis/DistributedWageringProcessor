@@ -1,8 +1,8 @@
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from "prom-client";
-import { Metrics, Source } from "../../application/ports";
+import { AuthMetrics, AuthRejection, KeySetRefresh, Metrics, Source } from "../../application/ports";
 
 /** Prometheus implementation of the Metrics port, exposed at GET /metrics. */
-export class PromMetrics implements Metrics {
+export class PromMetrics implements Metrics, AuthMetrics {
   readonly registry = new Registry();
 
   private readonly transactions: Counter;
@@ -24,6 +24,8 @@ export class PromMetrics implements Metrics {
   private readonly intakePending: Gauge;
   private readonly intakeOldestAge: Gauge;
   private readonly reconciliations: Counter;
+  private readonly authRejections: Counter;
+  private readonly keySetRefreshes: Counter;
 
   constructor(defaultLabels: Record<string, string> = {}, collectDefaults = true) {
     this.registry.setDefaultLabels(defaultLabels);
@@ -138,6 +140,18 @@ export class PromMetrics implements Metrics {
       labelNames: ["result"],
       registers,
     });
+    this.authRejections = new Counter({
+      name: "wagering_auth_rejections_total",
+      help: "HTTP requests refused by authentication or authorization, by reason",
+      labelNames: ["reason"],
+      registers,
+    });
+    this.keySetRefreshes = new Counter({
+      name: "wagering_auth_keyset_refreshes_total",
+      help: "Signing key set refreshes from the identity provider, by outcome",
+      labelNames: ["outcome"],
+      registers,
+    });
   }
 
   transactionDecided(l: { source: Source; kind: string; status: string; failureCode?: string | undefined }): void {
@@ -190,5 +204,13 @@ export class PromMetrics implements Metrics {
   }
   reconciliation(consistent: boolean): void {
     this.reconciliations.inc({ result: consistent ? "consistent" : "divergent" });
+  }
+
+  authRejected(reason: AuthRejection): void {
+    this.authRejections.inc({ reason });
+  }
+
+  keySetRefreshed(outcome: KeySetRefresh): void {
+    this.keySetRefreshes.inc({ outcome });
   }
 }

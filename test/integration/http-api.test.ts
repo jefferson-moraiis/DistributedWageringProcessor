@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { Api, newId } from "../support/api";
+import { Api, bearerFor, newId } from "../support/api";
 import { resetDatabaseOnce } from "../support/db";
 import { Instance, startInstance } from "../support/instances";
 import { createIsolatedQueues, deleteQueues, IsolatedQueues, testSqsClient } from "../support/sqs";
@@ -112,7 +112,8 @@ describe("HTTP status contract", () => {
     expect(byExternal.body).toMatchObject({ status: "PROCESSED", balance: { amount: "40.00" } });
     expect((await api.request("GET", `/providers/provider-a/wagering/transactions/nope`)).status).toBe(404);
     // A4-F07: the same identifier limits as the POST, so a malformed id is a 400, not a lookup.
-    expect((await api.request("GET", `/providers/${"p".repeat(65)}/wagering/transactions/x`)).status).toBe(400);
+    const asProviderA = await bearerFor({ provider: "provider-a" });
+    expect((await api.request("GET", `/providers/${"p".repeat(65)}/wagering/transactions/x`, undefined, asProviderA)).status).toBe(400);
     expect((await api.request("GET", `/providers/provider-a/wagering/transactions/${"e".repeat(129)}`)).status).toBe(400);
 
     const page1 = await api.request<{ items: { walletVersion: number }[]; nextCursor: string | null }>(
@@ -210,7 +211,7 @@ describe("operations", () => {
     expect((await api.submit(body)).status).toBe(200);
     expect(await instance.metric("wagering_duplicates_total", { layer: "idempotency_key" })).toBe(before + 1);
 
-    const text = await (await fetch(`${instance.url}/metrics`)).text();
+    const text = await (await fetch(`${instance.url}/metrics`, { headers: await bearerFor({ service: "metrics-scraper" }) })).text();
     for (const name of [
       "wagering_transactions_total",
       "wagering_duplicates_total",
