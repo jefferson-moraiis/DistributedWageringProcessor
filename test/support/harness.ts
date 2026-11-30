@@ -92,6 +92,37 @@ export const httpCtx = (): ExecutionContext => {
   return { source: "http", requestId, correlationId: requestId };
 };
 
+export function interleavingUnitOfWork(
+  inner: UnitOfWork,
+  after: "transactions.findByIdempotencyKey" | "rejections.findByIdempotencyKey",
+  between: () => Promise<void>,
+): UnitOfWork {
+  let done = false;
+  return {
+    read: (work) => inner.read(work),
+    run: (work) =>
+      inner.run((scope) => {
+        const [repo, method] = after.split(".") as ["transactions" | "rejections", string];
+        const target = scope[repo] as unknown as Record<string, unknown>;
+        const wrapped = new Proxy(target, {
+          get(obj, prop, receiver) {
+            const value = Reflect.get(obj, prop, receiver);
+            if (prop !== method || typeof value !== "function") return typeof value === "function" ? value.bind(obj) : value;
+            return async (...args: unknown[]) => {
+              const found = await (value as (...a: unknown[]) => Promise<unknown>).apply(obj, args);
+              if (!done && found === undefined) {
+                done = true;
+                await between();
+              }
+              return found;
+            };
+          },
+        });
+        return work({ ...scope, [repo]: wrapped });
+      }),
+  };
+}
+
 /**
  * Wraps a UnitOfWork so a chosen repository call fails inside the SQL
  * transaction — or, with "commit", so the work completes and the transaction

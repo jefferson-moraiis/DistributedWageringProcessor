@@ -3,9 +3,22 @@ import { ExternalTransactionConflictError, IdempotencyConflictError } from "../.
 import { computeWagerPayloadHash, WagerCommand } from "../../src/application/wagering/wager-command";
 import { Money } from "../../src/domain/money/money";
 import { FailureCode } from "../../src/domain/wagering/failure-code";
+import { UnitOfWork } from "../../src/application/ports";
+import { SubmitWagerTransactionUseCase } from "../../src/application/wagering/submit-wager-transaction";
+import { ReferenceRetryPolicy } from "../../src/domain/wagering/reference-retry-policy";
 import { WagerTransactionStatus } from "../../src/domain/wagering/wager-transaction";
+import { JsonLogger } from "../../src/infrastructure/observability/logger";
 import { assertGlobalLedgerInvariant, walletSnapshot } from "../support/db";
-import { brl, Harness, httpCtx, metricValue, openWallet, startHarness, wager } from "../support/harness";
+import {
+  brl,
+  Harness,
+  httpCtx,
+  interleavingUnitOfWork,
+  metricValue,
+  openWallet,
+  startHarness,
+  wager,
+} from "../support/harness";
 
 /** Use cases against the real schema (PostgreSQL in a container), no mocks. */
 let h: Harness;
@@ -20,6 +33,18 @@ afterAll(async () => {
 });
 
 const submit = (cmd: Parameters<Harness["app"]["submitWager"]["execute"]>[0]) => h.app.submitWager.execute(cmd, httpCtx());
+
+const submitterOver = (uow: UnitOfWork) =>
+  new SubmitWagerTransactionUseCase({
+    uow,
+    clock: h.app.clock,
+    ids: h.app.ids,
+    intake: h.app.intake,
+    retryPolicy: new ReferenceRetryPolicy(ReferenceRetryPolicy.defaults),
+    decider: h.app.decider,
+    metrics: h.metrics,
+    logger: new JsonLogger({}, "error", () => {}),
+  });
 
 async function outboxEvents(aggregateIds: string[]): Promise<string[]> {
   const rows: { event_type: string }[] = await h.ds.query(
@@ -417,6 +442,20 @@ describe("unknown wallet: one durable decision per key (IDEM-01)", () => {
     expect(await rejections(cmd)).toBe(1);
   });
 
+  test("IDEM-02: a rejection committed between the key lookup and the provider-id lookup is replayed, not a conflict", async () => {
+    const cmd = wager(ghost(), "BET", "10.00");
+    let winner: Awaited<ReturnType<typeof submit>> | undefined;
+    const racer = submitterOver(
+      interleavingUnitOfWork(h.app.uow, "rejections.findByIdempotencyKey", async () => {
+        winner = await submit(cmd);
+      }),
+    );
+    const late = await racer.execute(cmd, sqsCtx(`late-${Bun.randomUUIDv7()}`));
+    expect(winner?.result.idempotentReplay).toBe(false);
+    expect(late.result).toEqual({ ...winner!.result, idempotentReplay: true });
+    expect(await rejections(cmd)).toBe(1);
+  });
+
   test("concurrent identical requests across channels: one decision, one event", async () => {
     const cmd = wager(ghost(), "BET", "10.00");
     const results = await Promise.all([
@@ -426,6 +465,28 @@ describe("unknown wallet: one durable decision per key (IDEM-01)", () => {
     expect(results.filter((r) => !r.result.idempotentReplay)).toHaveLength(1);
     expect(new Set(results.map((r) => r.result.failureCode))).toEqual(new Set([FailureCode.WalletNotFound]));
     expect(await rejections(cmd)).toBe(1);
+  });
+});
+
+describe("same key arriving on both channels (IDEM-02)", () => {
+  test("an HTTP intake committed while a queue delivery settles is applied once, not dead-lettered as a conflict", async () => {
+    const w = await openWallet(h.app, "100.00");
+    const cmd = wager(w, "BET", "10.00");
+    const racer = submitterOver(
+      interleavingUnitOfWork(h.app.uow, "transactions.findByIdempotencyKey", async () => {
+        expect(await h.app.intake.register(cmd, computeWagerPayloadHash(cmd), httpCtx())).toBe("registered");
+      }),
+    );
+    const messageId = `idem-02-${Bun.randomUUIDv7()}`;
+    const delivered = await racer.execute(cmd, {
+      ...httpCtx(),
+      source: "sqs",
+      inbox: { consumerName: "idem-02", messageId, payloadHash: messageId.padEnd(64, "0").slice(0, 64) },
+    });
+    expect(delivered.result).toMatchObject({ status: "PROCESSED", balance: { amount: "90.00" }, idempotentReplay: false });
+    const http = await submit(cmd);
+    expect(http.result).toEqual({ ...delivered.result, idempotentReplay: true });
+    expect(await walletSnapshot(h.ds, w.id)).toMatchObject({ balance: "90.00", debits: 1 });
   });
 });
 

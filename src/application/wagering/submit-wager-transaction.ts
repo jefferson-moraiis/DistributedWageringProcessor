@@ -105,23 +105,29 @@ export class SubmitWagerTransactionUseCase implements SubmitWagerTransaction {
       // current holder commits; READ COMMITTED then gives us its result.
       const wallet = await scope.wallets.lockById(cmd.walletId);
 
-      const stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
+      let stored = await scope.transactions.findByIdempotencyKey(cmd.idempotencyKey);
+      if (!stored) {
+        // A key already decided as WALLET_NOT_FOUND replays that decision (IDEM-01).
+        const rejected = await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey);
+        if (rejected) return this.rejectionReplay(rejected, payloadHash);
+        const sameOperation = await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId);
+        if (sameOperation && sameOperation.idempotencyKey !== cmd.idempotencyKey) {
+          throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
+        }
+        stored = sameOperation;
+        if (!stored) {
+          const rejectedOperation = await scope.rejections.findByExternalId(cmd.providerId, cmd.externalTransactionId);
+          if (rejectedOperation && rejectedOperation.idempotencyKey === cmd.idempotencyKey) {
+            return this.rejectionReplay(rejectedOperation, payloadHash);
+          }
+          if (rejectedOperation) throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
+        }
+      }
       if (stored && !stored.awaitsProcessing()) {
         return { result: replayOrConflict(stored, payloadHash), duplicateMessage: false, decided: false };
       }
       if (stored && !stored.matchesPayload(payloadHash)) {
         throw new IdempotencyConflictError(stored.idempotencyKey);
-      }
-      if (!stored) {
-        // A key already decided as WALLET_NOT_FOUND replays that decision (IDEM-01).
-        const rejected = await scope.rejections.findByIdempotencyKey(cmd.idempotencyKey);
-        if (rejected) return this.rejectionReplay(rejected, payloadHash);
-        if (
-          (await scope.transactions.findByExternalId(cmd.providerId, cmd.externalTransactionId)) ||
-          (await scope.rejections.findByExternalId(cmd.providerId, cmd.externalTransactionId))
-        ) {
-          throw new ExternalTransactionConflictError(cmd.providerId, cmd.externalTransactionId);
-        }
       }
       if (!wallet) {
         return this.rejectUnknownWallet(scope, cmd, payloadHash, ctx, now);
