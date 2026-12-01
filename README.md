@@ -4,6 +4,8 @@ Solução do [desafio técnico da Jungle Gaming](https://github.com/junglegaming
 
 **Stack:** Bun 1.x · TypeScript strict · NestJS 11 · TypeORM · PostgreSQL 16 · SQS (MiniStack ou LocalStack) · Keycloak 26.8 (OAuth 2.0 client credentials) · Docker Compose.
 
+Um resumo de como a correção é garantida está em [Garantias](#garantias), e a organização do código em [Estrutura](#estrutura).
+
 ## Requisitos
 
 - [Bun](https://bun.sh) 1.x
@@ -96,6 +98,8 @@ As respostas seguem o mesmo padrão em todos os endpoints:
 - 403: token válido sem a permissão necessária;
 - 503 `AUTH_UNAVAILABLE`: as chaves do IdP não podem ser obtidas agora (pode reenviar).
 
+A permissão exigida por cada rota está na tabela da [API](#api).
+
 As mensagens da fila não levam token: a fila é o canal interno confiável do enunciado. O `providerId` da mensagem continua sujeito às mesmas regras de domínio.
 
 ## Desenvolvimento local
@@ -165,6 +169,26 @@ Status HTTP:
 | 422 | rejeição de negócio (+ `failureCode`) |
 | 500 | `FAILED` / erro inesperado |
 | 503 | falha transitória (+ `Retry-After`; pode reenviar com a mesma key) |
+
+Códigos de `failureCode` (`src/domain/wagering/failure-code.ts`):
+
+| Código | Quando | O que o provedor faz |
+|---|---|---|
+| `INSUFFICIENT_FUNDS` | débito maior que o saldo | não reenviar |
+| `REVERSAL_INSUFFICIENT_FUNDS` | rollback que deixaria o saldo negativo | não reenviar |
+| `BALANCE_LIMIT_EXCEEDED` | crédito que passaria do saldo máximo | não reenviar |
+| `CURRENCY_MISMATCH` | moeda diferente da wallet | corrigir o payload |
+| `PLAYER_WALLET_MISMATCH` | a wallet não é do `playerId` informado | corrigir o payload |
+| `WALLET_NOT_FOUND` | wallet inexistente (a decisão fica gravada; reenviar a mesma key devolve a mesma rejeição) | corrigir o payload |
+| `REFERENCE_NOT_FOUND` | a referência não chegou dentro do prazo de espera | corrigir o payload |
+| `REFERENCE_MISMATCH` | a referência é de outro provedor, jogador, wallet, moeda ou rodada | corrigir o payload |
+| `INVALID_REFERENCE_KIND` | tipo de referência não permitido (ex.: WIN referenciando outro WIN) | corrigir o payload |
+| `REFERENCE_NOT_PROCESSED` | a referência foi rejeitada ou falhou | não reenviar |
+| `REFERENCE_ALREADY_REVERSED` | a referência já foi estornada | não reenviar |
+| `REVERSAL_AMOUNT_MISMATCH` | estorno com valor diferente da referência | corrigir o payload |
+| `PROCESSING_RETRIES_EXHAUSTED` | falha de infraestrutura depois de esgotar as tentativas (status `FAILED`) | reenviar como nova transação |
+
+Os códigos de negócio respondem 422 e a transação fica `REJECTED`; `PROCESSING_RETRIES_EXHAUSTED` é o único de infraestrutura.
 
 ### SQS
 
@@ -253,26 +277,52 @@ Na rodada com MiniStack, as métricas do cluster depois da carga não mostraram 
 - **Outbox lag:** com o MiniStack, o publish é limitado pelo emulador, e o backlog cresce durante a carga e drena depois, sem perda. Com o LocalStack, o mesmo código publica com p95 abaixo de 1 s e sem backlog. Em SQS real, o limite seria o da própria AWS para FIFO (com high throughput), não o do relay.
 - **Limitações da medição:** gerador, banco, emulador, IdP e apps dividem os mesmos 8 threads, e cada coluna é uma única rodada (a variação entre rodadas não foi medida nesta revisão). As duas colunas foram medidas uma depois da outra, nas mesmas condições, e a diferença entre elas vem principalmente do emulador. Os números servem para comparar cenários, não como capacidade de produção, e não são comparáveis diretamente com medições de revisões sem autenticação ou com outra carga na máquina.
 
+## Garantias
+
+- **Idempotência:** a `Idempotency-Key` (HTTP) e o par `providerId` + `externalTransactionId` são únicos no banco. Um reenvio igual devolve o resultado gravado (200, `idempotentReplay: true`); a mesma key com payload diferente dá 409. Pela fila, o `inbox_messages` grava o recibo de cada mensagem na mesma transação da decisão.
+- **Concorrência na wallet:** cada decisão trava a linha da wallet (`FOR NO KEY UPDATE`) e atualiza com checagem de versão. O saldo nunca fica negativo e não há lost update entre instâncias.
+- **Ledger:** cada movimento grava uma entrada com saldo antes e depois e a versão da wallet. Ledger, inbox e rejeições são append-only, protegidos por triggers (`forbid_mutation`), e a reconciliação compara o saldo materializado com o reconstruído pelo ledger.
+- **Eventos:** os eventos de integração são gravados no `outbox_messages` na mesma transação da decisão e publicados depois por um relay (`FOR UPDATE SKIP LOCKED`), então nenhum evento sai sem a decisão nem se perde depois dela.
+- **Fora de ordem:** um WIN, LOSS, REFUND ou ROLLBACK cuja referência ainda não chegou fica `PENDING_REFERENCE` (HTTP 202) e é retomado por um worker com backoff até o TTL (`REFERENCE_RETRY_*`).
+- **Falhas no meio:** pelo HTTP, uma transação interrompida fica `PENDING` e é concluída por um reenvio ou pelo worker de transações travadas. Pela fila, a mensagem só recebe ack depois do commit; falhas transitórias voltam para a fila, e as permanentes vão para a DLQ.
+- **Banco com menor privilégio:** a aplicação conecta como `wagering_app`, sem DELETE, TRUNCATE, DDL nem permissão para desligar triggers.
+
 ## Estrutura
 
 ```
 src/
-  domain/          Money, Wallet, WagerTransaction, WalletLedgerEntry, regras, eventos, inbox/outbox
-  application/     use cases (um por arquivo, cada um com sua interface), ports/ por assunto, auth/ (Principal,
-                   Permission, política), decorators de autorização por caso de uso, readiness, erros
-  infrastructure/  TypeORM (schemas, migrations, repositórios, UoW), SQS, auth/ (JWT + JWKS), workers,
-                   health, logs, métricas, fault injection
+  main.ts            ponto de entrada
+  config.ts          variáveis de ambiente e defaults
+  domain/
+    money/           Money (valor inteiro em centavos, `bigint`, sem float)
+    wallet/          Wallet (saldo, versão, limites)
+    wagering/        WagerTransaction, regras de liquidação, códigos de falha, política de retry, eventos
+    ledger/          WalletLedgerEntry
+    messaging/       inbox, outbox, envelope dos eventos de integração
+    shared/          erro de domínio
+  application/
+    wagering/        submeter, decidir, resolver referência pendente, recuperar transação travada, registrar falha
+    wallets/         criar e reconciliar wallet
+    auth/            Principal e política de acesso
+    health/          readiness
+    ports/           interfaces por assunto (repositórios, unit of work, métricas, auth, sistema)
+  infrastructure/
+    persistence/     TypeORM: schemas, mappers, repositórios, unit of work, migrations/, stores/ (SQL específico), papel restrito
+    messaging/       cliente SQS e publisher de eventos
+    workers/         relay do outbox, worker de referências pendentes, worker de transações travadas
+    auth/            verificação de JWT e cache do JWKS
+    observability/   logs estruturados e métricas Prometheus
+    health/          indicadores de PostgreSQL e SQS
   interface/
-    contracts/     zod: validação, wallet, wager (mesmo parser para HTTP e SQS)
-    http/          common/ (request id, access log, erros), auth/ (guard e regras de acesso), wallets/,
-                   wagering/, operations/, docs/ — um controller por caso de uso, presenters separados
-    sqs/           consumer, parser da mensagem, classificador retry/DLQ, gateway SQS
-  app/             composition root, módulo Nest, tokens de injeção, ciclo de vida
+    contracts/       zod: o mesmo parser para HTTP e SQS
+    http/            common/ (request id, access log, erros), auth/ (guard), wallets/, wagering/, operations/, docs/
+    sqs/             consumer, parser da mensagem, classificador retry/DLQ, gateway SQS
+  app/               composition root, módulo Nest, tokens de injeção, ciclo de vida
 test/
-  unit/            domínio, política de acesso, validação de tokens
-  integration/     PostgreSQL + SQS + Keycloak reais
-  concurrency/     múltiplos processos, crashes, races
-  support/         harness, spawner de instâncias, emissor de tokens de teste, proxy TCP, filas isoladas, invariante global
-scripts/           migrations, token, teste de carga
-infra/             nginx (balanceamento das 3 instâncias), init do PostgreSQL, realm do Keycloak
+  unit/              domínio, política de acesso, validação de tokens, regressões
+  integration/       PostgreSQL + SQS + Keycloak reais
+  concurrency/       múltiplos processos, crashes, races
+  support/           harness, spawner de instâncias, emissor de tokens de teste, proxy TCP, filas isoladas, invariante global
+scripts/             migrate.ts (migrations e grant do papel restrito), token.ts, local-auth.ts, load-test.ts
+infra/               nginx.conf (balanceamento das 3 instâncias), postgres/init.sql, keycloak/wagering-realm.json
 ```
